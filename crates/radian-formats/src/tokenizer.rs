@@ -332,20 +332,17 @@ mod tests {
         vocab_strings.push(GgufValue::String(space.to_string()));
 
         let merges = vec![
-            "h e",
-            "l l",
-            "ll o",
-            "he llo",
-            &format!("{space} w"),
-            &format!("{sp_w} o"),
-            "r d",
-            "l d",
-            &format!("{sp_wo} r"),
+            "h e".to_string(),
+            "l l".to_string(),
+            "ll o".to_string(),
+            "he llo".to_string(),
+            format!("{space} w"),
+            format!("{sp_w} o"),
+            "r d".to_string(),
+            "l d".to_string(),
+            format!("{sp_wo} r"),
         ];
-        let merge_vals: Vec<GgufValue> = merges
-            .into_iter()
-            .map(|s| GgufValue::String(s.to_string()))
-            .collect();
+        let merge_vals: Vec<GgufValue> = merges.into_iter().map(GgufValue::String).collect();
 
         let bytes = GgufBuilder::new()
             .kv("tokenizer.ggml.model", GgufValue::String("gpt2".into()))
