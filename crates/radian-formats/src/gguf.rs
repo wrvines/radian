@@ -431,7 +431,11 @@ impl GgufFile {
     }
 
     /// Read the raw bytes of a single tensor directly from disk by seeking to its aligned offset.
-    pub fn read_tensor_bytes<P: AsRef<Path>>(&self, path: P, tensor: &TensorInfo) -> Result<Vec<u8>> {
+    pub fn read_tensor_bytes<P: AsRef<Path>>(
+        &self,
+        path: P,
+        tensor: &TensorInfo,
+    ) -> Result<Vec<u8>> {
         let size = tensor.byte_size().ok_or_else(|| {
             RadianError::InvalidShape(format!(
                 "cannot compute byte size for tensor '{}' ({})",
@@ -842,7 +846,8 @@ pub(crate) mod test_support {
         }
 
         pub fn tensor(mut self, name: &str, dims: Vec<u64>, ggml_type: u32, offset: u64) -> Self {
-            self.tensors.push((name.to_string(), dims, ggml_type, offset));
+            self.tensors
+                .push((name.to_string(), dims, ggml_type, offset));
             self
         }
 

@@ -149,8 +149,7 @@ impl BpeTokenizer {
             }
             TokenizerKind::SentencePiece => {
                 let normalized = format!("▁{}", text.replace(' ', "▁"));
-                let mut pieces: Vec<String> =
-                    normalized.chars().map(|c| c.to_string()).collect();
+                let mut pieces: Vec<String> = normalized.chars().map(|c| c.to_string()).collect();
                 self.apply_merges(&mut pieces);
                 for piece in pieces {
                     if let Some(&id) = self.token_to_id.get(&piece) {

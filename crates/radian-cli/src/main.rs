@@ -218,7 +218,9 @@ fn run_inspect(args: &[String]) -> ExitCode {
                     format_bytes(total_vram)
                 );
                 if fp.total_bytes < total_vram {
-                    println!("  Full weights fit in combined VRAM with headroom for KV/DeltaNet state.");
+                    println!(
+                        "  Full weights fit in combined VRAM with headroom for KV/DeltaNet state."
+                    );
                 } else if fp.resident_spine_bytes < total_vram {
                     let cache_budget = total_vram.saturating_sub(fp.resident_spine_bytes);
                     println!(
@@ -226,7 +228,9 @@ fn run_inspect(args: &[String]) -> ExitCode {
                         format_bytes(cache_budget)
                     );
                 } else {
-                    println!("  Resident Spine exceeds combined VRAM; layer split/CPU offload required.");
+                    println!(
+                        "  Resident Spine exceeds combined VRAM; layer split/CPU offload required."
+                    );
                 }
             }
         }
@@ -240,11 +244,7 @@ fn run_inspect(args: &[String]) -> ExitCode {
             Ok(tok) => {
                 let ids = tok.encode(text, true);
                 let roundtrip = tok.decode(&ids);
-                println!(
-                    "\nTokenizer ({:?}, vocab={}):",
-                    tok.kind,
-                    tok.vocab_size()
-                );
+                println!("\nTokenizer ({:?}, vocab={}):", tok.kind, tok.vocab_size());
                 println!("  Input   : {text:?}");
                 println!("  IDs ({}) : {ids:?}", ids.len());
                 println!("  Decoded : {roundtrip:?}");

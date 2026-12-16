@@ -166,7 +166,9 @@ mod tests {
     #[test]
     fn q4_0_wave32_repack_is_bit_exact() {
         // Test non-multiple-of-32 block count (37 blocks) to verify tail tile padding.
-        let raw: Vec<u8> = (0..(37 * 18)).map(|i| ((i * 73 + 11) % 251) as u8).collect();
+        let raw: Vec<u8> = (0..(37 * 18))
+            .map(|i| ((i * 73 + 11) % 251) as u8)
+            .collect();
         let repacked = repack_q4_0_wave32(&raw).unwrap();
         assert_eq!(repacked.num_blocks, 37);
         assert_eq!(repacked.scales_f16.len(), 64);
