@@ -271,8 +271,16 @@ pub fn probe_to_json(probe: &SystemProbe) -> String {
     let _ = writeln!(out, "  \"cpu_arch\": \"{}\",", escape_json(&probe.cpu_arch));
     let _ = writeln!(out, "  \"logical_cpus\": {},", probe.logical_cpus);
     let _ = writeln!(out, "  \"hip_runtime_found\": {},", probe.hip_runtime_found);
-    let _ = writeln!(out, "  \"vulkan_loader_found\": {},", probe.vulkan_loader_found);
-    let _ = writeln!(out, "  \"io_uring_supported\": {},", probe.io_uring_supported);
+    let _ = writeln!(
+        out,
+        "  \"vulkan_loader_found\": {},",
+        probe.vulkan_loader_found
+    );
+    let _ = writeln!(
+        out,
+        "  \"io_uring_supported\": {},",
+        probe.io_uring_supported
+    );
     out.push_str("  \"devices\": [");
     for (idx, dev) in probe.devices.iter().enumerate() {
         if idx > 0 {
@@ -284,13 +292,25 @@ pub fn probe_to_json(probe: &SystemProbe) -> String {
         let _ = writeln!(out, "      \"gfx\": \"{}\",", dev.arch.gfx_name());
         let _ = writeln!(out, "      \"family\": \"{}\",", dev.arch.family_name());
         let _ = writeln!(out, "      \"tier\": \"{}\",", dev.tier);
-        let _ = writeln!(out, "      \"recommended_backend\": \"{}\",", dev.recommended_backend);
+        let _ = writeln!(
+            out,
+            "      \"recommended_backend\": \"{}\",",
+            dev.recommended_backend
+        );
         let _ = writeln!(out, "      \"wavefront\": {},", dev.wavefront as u32);
         let _ = writeln!(out, "      \"vram_total_bytes\": {},", dev.vram_total_bytes);
-        let _ = writeln!(out, "      \"vram_visible_bytes\": {},", dev.vram_visible_bytes);
+        let _ = writeln!(
+            out,
+            "      \"vram_visible_bytes\": {},",
+            dev.vram_visible_bytes
+        );
         let _ = writeln!(out, "      \"rebar_enabled\": {},", dev.rebar_enabled);
         let _ = writeln!(out, "      \"wmma_fp8\": {},", dev.matrix_caps.wmma_fp8);
-        let _ = writeln!(out, "      \"wmma_fp16_bf16\": {},", dev.matrix_caps.wmma_fp16_bf16);
+        let _ = writeln!(
+            out,
+            "      \"wmma_fp16_bf16\": {},",
+            dev.matrix_caps.wmma_fp16_bf16
+        );
         let _ = writeln!(out, "      \"int_dot4\": {}", dev.matrix_caps.int_dot4);
         out.push_str("    }");
     }
@@ -322,13 +342,34 @@ mod tests {
 
     #[test]
     fn decodes_kfd_gfx_versions() {
-        assert_eq!(decode_kfd_gfx_target_version(120_001).as_deref(), Some("gfx1201"));
-        assert_eq!(decode_kfd_gfx_target_version(110_000).as_deref(), Some("gfx1100"));
-        assert_eq!(decode_kfd_gfx_target_version(100_300).as_deref(), Some("gfx1030"));
-        assert_eq!(decode_kfd_gfx_target_version(100_100).as_deref(), Some("gfx1010"));
-        assert_eq!(decode_kfd_gfx_target_version(90_006).as_deref(), Some("gfx906"));
-        assert_eq!(decode_kfd_gfx_target_version(90_012).as_deref(), Some("gfx90c"));
-        assert_eq!(decode_kfd_gfx_target_version(80_003).as_deref(), Some("gfx803"));
+        assert_eq!(
+            decode_kfd_gfx_target_version(120_001).as_deref(),
+            Some("gfx1201")
+        );
+        assert_eq!(
+            decode_kfd_gfx_target_version(110_000).as_deref(),
+            Some("gfx1100")
+        );
+        assert_eq!(
+            decode_kfd_gfx_target_version(100_300).as_deref(),
+            Some("gfx1030")
+        );
+        assert_eq!(
+            decode_kfd_gfx_target_version(100_100).as_deref(),
+            Some("gfx1010")
+        );
+        assert_eq!(
+            decode_kfd_gfx_target_version(90_006).as_deref(),
+            Some("gfx906")
+        );
+        assert_eq!(
+            decode_kfd_gfx_target_version(90_012).as_deref(),
+            Some("gfx90c")
+        );
+        assert_eq!(
+            decode_kfd_gfx_target_version(80_003).as_deref(),
+            Some("gfx803")
+        );
         assert_eq!(decode_kfd_gfx_target_version(0), None);
     }
 
