@@ -425,6 +425,22 @@ impl HybridModel {
         pos: usize,
         num_threads: usize,
     ) -> Result<&'a [f32]> {
+        self.prefill_token(state, token_id, pos, num_threads)?;
+        let cfg = &self.config;
+        rmsnorm(&mut state.xb, &state.x, &self.output_norm, cfg.rms_norm_eps)?;
+        let head = self.output_head.as_ref().unwrap_or(&self.token_embd);
+        run_matvec(&mut state.logits, head, &state.xb, num_threads)?;
+        Ok(&state.logits)
+    }
+
+    /// Advance the model state for an intermediate prompt token, leaving logits unchanged.
+    pub fn prefill_token(
+        &self,
+        state: &mut HybridState,
+        token_id: u32,
+        pos: usize,
+        num_threads: usize,
+    ) -> Result<()> {
         if pos >= state.max_seq_len {
             return Err(RadianError::InvalidShape(format!(
                 "position {pos} exceeds HybridState max_seq_len {}",
@@ -492,11 +508,7 @@ impl HybridModel {
         if pos + 1 > state.manager.seq_len() {
             state.manager.set_seq_len(pos + 1);
         }
-
-        rmsnorm(&mut state.xb, &state.x, &self.output_norm, cfg.rms_norm_eps)?;
-        let head = self.output_head.as_ref().unwrap_or(&self.token_embd);
-        run_matvec(&mut state.logits, head, &state.xb, num_threads)?;
-        Ok(&state.logits)
+        Ok(())
     }
 
     /// Total in-memory weight footprint in bytes (Resident Spine + Routed Experts).
@@ -1302,6 +1314,29 @@ mod tests {
             output_norm: vec![1.0; hidden],
             output_head: None,
         }
+    }
+
+    #[test]
+    fn state_only_prefill_preserves_hybrid_decode_and_rollback() {
+        let model = synth_hybrid_3_to_1_moe_model();
+        let mut reference = HybridState::new(&model, 32, 4).unwrap();
+        let mut state = HybridState::new(&model, 32, 4).unwrap();
+        state.logits.fill(-42.0);
+        // Cross a KV page boundary while updating the recurrent layers.
+        for pos in 0..17 {
+            let token = (pos % 16) as u32;
+            model.forward_token(&mut reference, token, pos, 1).unwrap();
+            model.prefill_token(&mut state, token, pos, 1).unwrap();
+            assert_eq!(state.logits(), &[-42.0; 16]);
+        }
+        assert_eq!(state.manager.seq_len(), 17);
+        let checkpoint = state.checkpoint();
+        let expected = model.forward_token(&mut reference, 5, 17, 1).unwrap();
+        assert_eq!(model.forward_token(&mut state, 5, 17, 1).unwrap(), expected);
+        state.rollback(checkpoint).unwrap();
+        assert_eq!(model.forward_token(&mut state, 5, 17, 1).unwrap(), expected);
+        let expected = model.forward_token(&mut reference, 9, 18, 1).unwrap();
+        assert_eq!(model.forward_token(&mut state, 9, 18, 1).unwrap(), expected);
     }
 
     #[test]
