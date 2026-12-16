@@ -53,9 +53,7 @@ pub fn compile_and_verify_shaders() -> Result<Vec<CompiledShader>> {
             .arg("-o")
             .arg(&spv_path)
             .output()
-            .map_err(|e| {
-                RadianError::BackendUnavailable(format!("failed to invoke glslc: {e}"))
-            })?;
+            .map_err(|e| RadianError::BackendUnavailable(format!("failed to invoke glslc: {e}")))?;
 
         if !out.status.success() {
             let stderr = String::from_utf8_lossy(&out.stderr);

@@ -8,7 +8,9 @@ use std::time::Instant;
 use radian_backend_vulkan::compile_and_verify_shaders;
 use radian_formats::{BpeTokenizer, GgufFile};
 use radian_hal::probe::{format_bytes, probe_system, probe_to_json};
-use radian_models::{DenseModel, DenseState, HipDenseModel, HipDenseState, Sampler, SamplingConfig};
+use radian_models::{
+    DenseModel, DenseState, HipDenseModel, HipDenseState, Sampler, SamplingConfig,
+};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -316,7 +318,10 @@ fn run_verify_shaders() -> ExitCode {
                     s.spv_path.display()
                 );
             }
-            println!("\nCompiled {} Vulkan compute shaders cleanly.", compiled.len());
+            println!(
+                "\nCompiled {} Vulkan compute shaders cleanly.",
+                compiled.len()
+            );
             ExitCode::SUCCESS
         }
         Err(err) => {

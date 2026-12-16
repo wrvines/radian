@@ -22,7 +22,9 @@ pub fn run_hip_parity(device_id: usize) -> Result<(String, String, Vec<ParityChe
     {
         let n = 2048;
         let x: Vec<f32> = (0..n).map(|i| ((i as f32) * 0.017 - 0.5).sin()).collect();
-        let w: Vec<f32> = (0..n).map(|i| 0.8 + 0.4 * ((i as f32) * 0.011).cos()).collect();
+        let w: Vec<f32> = (0..n)
+            .map(|i| 0.8 + 0.4 * ((i as f32) * 0.011).cos())
+            .collect();
         let mut cpu_out = vec![0.0_f32; n];
         rmsnorm(&mut cpu_out, &x, &w, 1e-5)?;
 
@@ -75,7 +77,9 @@ pub fn run_hip_parity(device_id: usize) -> Result<(String, String, Vec<ParityChe
     {
         let rows = 128;
         let cols = 512;
-        let x: Vec<f32> = (0..cols).map(|i| ((i as f32) * 0.031 - 1.0).sin()).collect();
+        let x: Vec<f32> = (0..cols)
+            .map(|i| ((i as f32) * 0.031 - 1.0).sin())
+            .collect();
         let d_x = ctx.upload_f32(&x)?;
         let d_out = ctx.alloc_f32(rows)?;
 
