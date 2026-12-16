@@ -1,0 +1,36 @@
+# Rust build artifacts
+/target/
+**/*.rs.bk
+
+# Compiled GPU kernels & shader binaries
+**/*.hsaco
+**/*.co
+**/*.spv
+**/*.o
+**/*.so
+**/*.dylib
+**/*.dll
+
+# Model weights, caches, and datasets
+*.gguf
+*.strx
+*.safetensors
+*.bin
+*.pt
+*.pth
+models/
+weights/
+
+# Benchmark & profiling outputs
+*.profraw
+*.profdata
+*.perf
+flamegraph.svg
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
+*.swo

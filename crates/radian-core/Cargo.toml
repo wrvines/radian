@@ -1,0 +1,10 @@
+[package]
+name = "radian-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Core types, quantization specs, AMD ISA tier matrix, and model configs for Radian"
+
+[dependencies]

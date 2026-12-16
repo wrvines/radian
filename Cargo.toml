@@ -1,0 +1,19 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/radian-core",
+    "crates/radian-hal",
+    "crates/radian-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.78"
+license = "Apache-2.0 OR MIT"
+repository = "https://github.com/wrvines/radian"
+description = "AMD-specialized LLM inference engine for RDNA, Vega, and GCN GPUs"
+
+[workspace.dependencies]
+radian-core = { path = "crates/radian-core" }
+radian-hal = { path = "crates/radian-hal" }
