@@ -34,12 +34,12 @@ impl CliBackend {
 
 enum Runner {
     Hip {
-        model: HipDenseModel,
-        state: HipDenseState,
+        model: Box<HipDenseModel>,
+        state: Box<HipDenseState>,
     },
     Cpu {
-        model: DenseModel,
-        state: DenseState,
+        model: Box<DenseModel>,
+        state: Box<DenseState>,
         threads: usize,
     },
 }
@@ -59,8 +59,8 @@ impl Runner {
                 let state = DenseState::new(&cfg, effective_ctx);
                 Ok((
                     Self::Cpu {
-                        model: dense,
-                        state,
+                        model: Box::new(dense),
+                        state: Box::new(state),
                         threads,
                     },
                     desc,
@@ -80,8 +80,8 @@ impl Runner {
                 );
                 Ok((
                     Self::Hip {
-                        model: gpu_model,
-                        state: gpu_state,
+                        model: Box::new(gpu_model),
+                        state: Box::new(gpu_state),
                     },
                     desc,
                 ))
@@ -102,8 +102,8 @@ impl Runner {
                             );
                             return Ok((
                                 Self::Hip {
-                                    model: gpu_model,
-                                    state: gpu_state,
+                                    model: Box::new(gpu_model),
+                                    state: Box::new(gpu_state),
                                 },
                                 desc,
                             ));
@@ -117,8 +117,8 @@ impl Runner {
                 let state = DenseState::new(&cfg, effective_ctx);
                 Ok((
                     Self::Cpu {
-                        model: dense,
-                        state,
+                        model: Box::new(dense),
+                        state: Box::new(state),
                         threads,
                     },
                     desc,
