@@ -462,7 +462,9 @@ fn run_infer(args: &[String]) -> ExitCode {
 
 fn run_bench(args: &[String]) -> ExitCode {
     let Some(path) = args.first() else {
-        eprintln!("usage: radian bench <model.gguf> [--pp 32] [--tg 16] [--ctx 2048] [--threads N]");
+        eprintln!(
+            "usage: radian bench <model.gguf> [--pp 32] [--tg 16] [--ctx 2048] [--threads N]"
+        );
         return ExitCode::from(2);
     };
 

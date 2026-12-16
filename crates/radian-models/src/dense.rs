@@ -255,12 +255,7 @@ impl DenseModel {
             add_inplace(&mut state.x, &state.proj_out)?;
         }
 
-        rmsnorm(
-            &mut state.xb,
-            &state.x,
-            &self.output_norm,
-            cfg.rms_norm_eps,
-        )?;
+        rmsnorm(&mut state.xb, &state.x, &self.output_norm, cfg.rms_norm_eps)?;
         let head = self.output_head.as_ref().unwrap_or(&self.token_embd);
         run_matvec(&mut state.logits, head, &state.xb, num_threads)?;
         Ok(&state.logits)
@@ -465,7 +460,9 @@ mod tests {
         }
 
         for step in 0..4 {
-            let logits = model.forward_token(&mut state, next_tok, 3 + step, 1).unwrap();
+            let logits = model
+                .forward_token(&mut state, next_tok, 3 + step, 1)
+                .unwrap();
             assert!(logits.iter().all(|v| v.is_finite()));
             next_tok = sampler.sample(logits);
             assert!((next_tok as usize) < cfg.vocab_size);

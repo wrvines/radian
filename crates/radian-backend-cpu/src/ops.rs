@@ -175,9 +175,9 @@ pub fn matvec_quant(
             }));
         }
         for handle in handles {
-            handle
-                .join()
-                .map_err(|_| RadianError::BackendUnavailable("CPU worker thread panicked".into()))??;
+            handle.join().map_err(|_| {
+                RadianError::BackendUnavailable("CPU worker thread panicked".into())
+            })??;
         }
         Ok(())
     })

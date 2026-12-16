@@ -58,17 +58,11 @@ pub fn row_bytes(ggml_type: GgmlType, cols: usize) -> Result<usize> {
             "cannot compute row byte stride for {cols} x {ggml_type}"
         ))
     })?;
-    usize::try_from(bytes)
-        .map_err(|_| RadianError::InvalidShape("row byte stride overflow".into()))
+    usize::try_from(bytes).map_err(|_| RadianError::InvalidShape("row byte stride overflow".into()))
 }
 
 /// Dequantize a single row of `cols` elements from GGML storage into `out`.
-pub fn dequantize_row(
-    raw: &[u8],
-    ggml_type: GgmlType,
-    cols: usize,
-    out: &mut [f32],
-) -> Result<()> {
+pub fn dequantize_row(raw: &[u8], ggml_type: GgmlType, cols: usize, out: &mut [f32]) -> Result<()> {
     if out.len() != cols {
         return Err(RadianError::InvalidShape(format!(
             "dequant output len {} != cols {cols}",
@@ -133,11 +127,15 @@ pub fn dot_row_f32(raw: &[u8], ggml_type: GgmlType, x: &[f32]) -> Result<f32> {
         GgmlType::F16 => raw
             .chunks_exact(2)
             .zip(x.iter())
-            .fold(0.0_f32, |acc, (b, &xv)| acc + f16_to_f32(read_le_u16(b)) * xv),
+            .fold(0.0_f32, |acc, (b, &xv)| {
+                acc + f16_to_f32(read_le_u16(b)) * xv
+            }),
         GgmlType::BF16 => raw
             .chunks_exact(2)
             .zip(x.iter())
-            .fold(0.0_f32, |acc, (b, &xv)| acc + bf16_to_f32(read_le_u16(b)) * xv),
+            .fold(0.0_f32, |acc, (b, &xv)| {
+                acc + bf16_to_f32(read_le_u16(b)) * xv
+            }),
         GgmlType::Q4_0 => dot_q4_0(raw, x),
         GgmlType::Q5_0 => dot_q5_0(raw, x),
         GgmlType::Q8_0 => dot_q8_0(raw, x),
