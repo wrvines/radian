@@ -162,9 +162,9 @@ impl HipContext {
             api.check((api.hip_set_device)(dev_i32), "hipSetDevice")?;
         }
 
-        let device_name = query_device_string(&api, dev_i32, api.hip_device_get_name)
+        let device_name = query_device_string(dev_i32, api.hip_device_get_name)
             .unwrap_or_else(|| format!("HIP Device {device_id}"));
-        let pci_bus_id = query_device_string(&api, dev_i32, api.hip_device_get_pci_bus_id);
+        let pci_bus_id = query_device_string(dev_i32, api.hip_device_get_pci_bus_id);
 
         let gfx_target = resolve_gfx_target(device_id, pci_bus_id.as_deref())?;
         let hsaco_path = compile_or_load_hsaco(&gfx_target)?;
@@ -570,7 +570,6 @@ fn get_kernel(api: &HipApi, module: HipModule, name: &str) -> Result<HipFunction
 }
 
 fn query_device_string(
-    api: &HipApi,
     device_id: c_int,
     func: unsafe extern "C" fn(*mut c_char, c_int, c_int) -> c_int,
 ) -> Option<String> {
