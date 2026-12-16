@@ -15,3 +15,4 @@ path = "src/main.rs"
 radian-core = { workspace = true }
 radian-formats = { workspace = true }
 radian-hal = { workspace = true }
+radian-models = { workspace = true }

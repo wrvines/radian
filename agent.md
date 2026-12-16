@@ -8,7 +8,7 @@ The engine is written in **Rust** for the host runtime (scheduler, memory tierin
 
 **Primary model focus:** **Hybrid Linear-Attention + Sparse MoE** architectures (interleaved Gated DeltaNet + periodic Full/Sparse Attention + fine-grained MoE + shared experts + MTP, e.g., Qwen3-Next, Qwen4-35B-A3B, Qwen3.8-Flash-Next, Inkling 2 Mini), alongside **Dense Transformers** (Llama 3, Qwen 2.5/3, Mistral), **Standard MoE** (Qwen3-MoE, Mixtral), and **DeepSeek-style MoE** (MLA + MTP).
 
-**Current Milestone:** Phase 1 (Slice 1A in progress) — `radian-formats` (GGUF v3 header/config parser, BPE tokenizer, Wave32 repacker) and `radian inspect` CLI. Phase 0 is complete and verified on GitHub Actions CI + `llmserver`.
+**Current Milestone:** Phase 1 (Slice 1B complete) — `radian-formats`, `radian-backend-cpu` (FP32 + quantized `Q4_0`/`Q5_0`/`Q8_0`/`Q4_K`/`Q5_K`/`Q6_K`/`F16`/`BF16` oracle + Gated DeltaNet reference), `radian-models` (Dense Transformer runner for Llama 3 / Qwen 2.5 & 3 / Mistral), and `radian probe` / `inspect` / `run` / `bench`. Next up: **Slice 1C** (`radian-backend-hip` dynamic `libamdhip64.so` + native `gfx1030`/`gfx1031` Wave32 `dot4` `.hsaco` kernels, and `radian-backend-vulkan` SPIR-V backend).
 
 ### Reference Development & Test Host (`llmserver`)
 

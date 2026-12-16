@@ -1,0 +1,13 @@
+[package]
+name = "radian-models"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Explicit model runners (Dense, MoE, DeepSeek MLA, Hybrid DeltaNet-MoE) for Radian"
+
+[dependencies]
+radian-backend-cpu = { workspace = true }
+radian-core = { workspace = true }
+radian-formats = { workspace = true }

@@ -1,0 +1,12 @@
+[package]
+name = "radian-backend-cpu"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Golden FP32 reference and multi-threaded quantized CPU compute backend for Radian"
+
+[dependencies]
+radian-core = { workspace = true }
+radian-formats = { workspace = true }

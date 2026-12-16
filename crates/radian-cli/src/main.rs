@@ -1,8 +1,11 @@
 use std::env;
+use std::io::{self, Write};
 use std::process::ExitCode;
+use std::time::Instant;
 
 use radian_formats::{BpeTokenizer, GgufFile};
 use radian_hal::probe::{format_bytes, probe_system, probe_to_json};
+use radian_models::{DenseModel, DenseState, Sampler, SamplingConfig};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -23,10 +26,8 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Some("inspect") => run_inspect(&args[1..]),
-        Some("run" | "bench") => {
-            eprintln!("radian: scheduled for Phase 1B (see docs/architecture.md)");
-            ExitCode::from(2)
-        }
+        Some("run") => run_infer(&args[1..]),
+        Some("bench") => run_bench(&args[1..]),
         Some("pack") => {
             eprintln!("radian: .strx packer scheduled for Phase 3 (see docs/architecture.md)");
             ExitCode::from(2)
@@ -41,6 +42,12 @@ fn main() -> ExitCode {
             ExitCode::from(2)
         }
     }
+}
+
+fn default_threads() -> usize {
+    std::thread::available_parallelism()
+        .map(usize::from)
+        .unwrap_or(1)
 }
 
 fn run_probe(as_json: bool) {
@@ -259,6 +266,320 @@ fn run_inspect(args: &[String]) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+fn run_infer(args: &[String]) -> ExitCode {
+    let Some(path) = args.first() else {
+        eprintln!(
+            "usage: radian run <model.gguf> --prompt \"text\" [--max-tokens 64] [--temp 0.0] [--ctx 2048] [--threads N]"
+        );
+        return ExitCode::from(2);
+    };
+
+    let mut prompt = String::from("Hello");
+    let mut max_tokens: usize = 64;
+    let mut ctx_len: usize = 2048;
+    let mut threads = default_threads();
+    let mut sampling = SamplingConfig::default();
+
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--prompt" | "-p" => {
+                if let Some(val) = args.get(i + 1) {
+                    prompt = val.clone();
+                    i += 2;
+                    continue;
+                }
+            }
+            "--max-tokens" | "-n" => {
+                if let Some(val) = args.get(i + 1).and_then(|s| s.parse().ok()) {
+                    max_tokens = val;
+                    i += 2;
+                    continue;
+                }
+            }
+            "--ctx" | "-c" => {
+                if let Some(val) = args.get(i + 1).and_then(|s| s.parse().ok()) {
+                    ctx_len = val;
+                    i += 2;
+                    continue;
+                }
+            }
+            "--threads" | "-t" => {
+                if let Some(val) = args.get(i + 1).and_then(|s| s.parse().ok()) {
+                    threads = val;
+                    i += 2;
+                    continue;
+                }
+            }
+            "--temp" => {
+                if let Some(val) = args.get(i + 1).and_then(|s| s.parse().ok()) {
+                    sampling.temperature = val;
+                    i += 2;
+                    continue;
+                }
+            }
+            "--top-k" => {
+                if let Some(val) = args.get(i + 1).and_then(|s| s.parse().ok()) {
+                    sampling.top_k = val;
+                    i += 2;
+                    continue;
+                }
+            }
+            "--top-p" => {
+                if let Some(val) = args.get(i + 1).and_then(|s| s.parse().ok()) {
+                    sampling.top_p = val;
+                    i += 2;
+                    continue;
+                }
+            }
+            "--seed" => {
+                if let Some(val) = args.get(i + 1).and_then(|s| s.parse().ok()) {
+                    sampling.seed = val;
+                    i += 2;
+                    continue;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+
+    let load_start = Instant::now();
+    let gguf = match GgufFile::open(path) {
+        Ok(f) => f,
+        Err(err) => {
+            eprintln!("radian run: failed to open '{path}': {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let tokenizer = match BpeTokenizer::from_gguf(&gguf) {
+        Ok(t) => t,
+        Err(err) => {
+            eprintln!("radian run: tokenizer error: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let model = match DenseModel::load_gguf(path, &gguf) {
+        Ok(m) => m,
+        Err(err) => {
+            eprintln!("radian run: model load error: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let load_secs = load_start.elapsed().as_secs_f64();
+
+    let effective_ctx = ctx_len.min(model.config.max_context_len.max(1));
+    let mut state = DenseState::new(&model.config, effective_ctx);
+    let mut sampler = Sampler::new(sampling);
+
+    let prompt_tokens = tokenizer.encode(&prompt, true);
+    if prompt_tokens.is_empty() {
+        eprintln!("radian run: prompt produced 0 tokens");
+        return ExitCode::FAILURE;
+    }
+
+    eprintln!(
+        "Loaded {} ({}, {}) in {:.2}s | CPU backend ({threads} threads, ctx={effective_ctx})",
+        gguf.model_name().unwrap_or(path),
+        model.arch_name,
+        format_bytes(model.weight_bytes() as u64),
+        load_secs
+    );
+
+    let pp_start = Instant::now();
+    let mut next_token = 0_u32;
+    for (pos, &tok) in prompt_tokens.iter().enumerate() {
+        match model.forward_token(&mut state, tok, pos, threads) {
+            Ok(logits) => {
+                if pos + 1 == prompt_tokens.len() {
+                    next_token = sampler.sample(logits);
+                }
+            }
+            Err(err) => {
+                eprintln!("\nradian run: prefill failed at pos {pos}: {err}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+    let pp_secs = pp_start.elapsed().as_secs_f64();
+
+    print!("{prompt}");
+    let _ = io::stdout().flush();
+
+    let tg_start = Instant::now();
+    let mut generated_ids: Vec<u32> = Vec::with_capacity(max_tokens);
+    let mut prev_decoded = String::new();
+
+    for step in 0..max_tokens {
+        let pos = prompt_tokens.len() + step;
+        if pos >= effective_ctx {
+            break;
+        }
+        if Some(next_token) == tokenizer.eos_id {
+            break;
+        }
+
+        generated_ids.push(next_token);
+        let full_decoded = tokenizer.decode(&generated_ids);
+        if let Some(delta) = full_decoded.strip_prefix(&prev_decoded) {
+            print!("{delta}");
+            let _ = io::stdout().flush();
+        }
+        prev_decoded = full_decoded;
+
+        match model.forward_token(&mut state, next_token, pos, threads) {
+            Ok(logits) => next_token = sampler.sample(logits),
+            Err(err) => {
+                eprintln!("\nradian run: decode failed at pos {pos}: {err}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+    let tg_secs = tg_start.elapsed().as_secs_f64();
+
+    println!();
+    let pp_tps = if pp_secs > 0.0 {
+        prompt_tokens.len() as f64 / pp_secs
+    } else {
+        0.0
+    };
+    let tg_tps = if tg_secs > 0.0 {
+        generated_ids.len() as f64 / tg_secs
+    } else {
+        0.0
+    };
+    eprintln!(
+        "\nStats: prefill {} tok in {:.2}s ({:.2} tok/s) | decode {} tok in {:.2}s ({:.2} tok/s)",
+        prompt_tokens.len(),
+        pp_secs,
+        pp_tps,
+        generated_ids.len(),
+        tg_secs,
+        tg_tps
+    );
+    ExitCode::SUCCESS
+}
+
+fn run_bench(args: &[String]) -> ExitCode {
+    let Some(path) = args.first() else {
+        eprintln!("usage: radian bench <model.gguf> [--pp 32] [--tg 16] [--ctx 2048] [--threads N]");
+        return ExitCode::from(2);
+    };
+
+    let mut pp_tokens: usize = 32;
+    let mut tg_tokens: usize = 16;
+    let mut ctx_len: usize = 2048;
+    let mut threads = default_threads();
+
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--pp" => {
+                if let Some(val) = args.get(i + 1).and_then(|s| s.parse().ok()) {
+                    pp_tokens = val;
+                    i += 2;
+                    continue;
+                }
+            }
+            "--tg" => {
+                if let Some(val) = args.get(i + 1).and_then(|s| s.parse().ok()) {
+                    tg_tokens = val;
+                    i += 2;
+                    continue;
+                }
+            }
+            "--ctx" | "-c" => {
+                if let Some(val) = args.get(i + 1).and_then(|s| s.parse().ok()) {
+                    ctx_len = val;
+                    i += 2;
+                    continue;
+                }
+            }
+            "--threads" | "-t" => {
+                if let Some(val) = args.get(i + 1).and_then(|s| s.parse().ok()) {
+                    threads = val;
+                    i += 2;
+                    continue;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+
+    let gguf = match GgufFile::open(path) {
+        Ok(f) => f,
+        Err(err) => {
+            eprintln!("radian bench: failed to open '{path}': {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let model = match DenseModel::load_gguf(path, &gguf) {
+        Ok(m) => m,
+        Err(err) => {
+            eprintln!("radian bench: model load error: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let effective_ctx = ctx_len
+        .max(pp_tokens + tg_tokens + 1)
+        .min(model.config.max_context_len.max(1));
+    let mut state = DenseState::new(&model.config, effective_ctx);
+    let mut sampler = Sampler::new(SamplingConfig::default());
+    let weight_gib = model.weight_bytes() as f64 / (1024.0 * 1024.0 * 1024.0);
+
+    let pp_start = Instant::now();
+    let mut next_tok = 1_u32;
+    for pos in 0..pp_tokens {
+        let tok = ((pos % model.config.vocab_size.max(2)) as u32).max(1);
+        match model.forward_token(&mut state, tok, pos, threads) {
+            Ok(logits) => next_tok = sampler.sample(logits),
+            Err(err) => {
+                eprintln!("radian bench: pp failed: {err}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+    let pp_secs = pp_start.elapsed().as_secs_f64();
+
+    let tg_start = Instant::now();
+    for step in 0..tg_tokens {
+        let pos = pp_tokens + step;
+        match model.forward_token(&mut state, next_tok, pos, threads) {
+            Ok(logits) => next_tok = sampler.sample(logits),
+            Err(err) => {
+                eprintln!("radian bench: tg failed: {err}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+    let tg_secs = tg_start.elapsed().as_secs_f64();
+
+    let pp_tps = if pp_secs > 0.0 {
+        pp_tokens as f64 / pp_secs
+    } else {
+        0.0
+    };
+    let tg_tps = if tg_secs > 0.0 {
+        tg_tokens as f64 / tg_secs
+    } else {
+        0.0
+    };
+    let eff_bw = tg_tps * weight_gib;
+
+    println!("Radian Benchmark (v{VERSION}, CPU {threads} threads)");
+    println!(
+        "Model : {} ({}, {})",
+        gguf.model_name().unwrap_or(path),
+        model.arch_name,
+        format_bytes(model.weight_bytes() as u64)
+    );
+    println!("  pp{pp_tokens:<4}: {pp_tps:.2} tok/s ({pp_secs:.2}s)");
+    println!("  tg{tg_tokens:<4}: {tg_tps:.2} tok/s ({tg_secs:.2}s, ~{eff_bw:.2} GiB/s weight BW)");
+    ExitCode::SUCCESS
+}
+
 fn yes_no(flag: bool) -> &'static str {
     if flag {
         "yes"
@@ -277,8 +598,8 @@ USAGE:
 COMMANDS:
     probe [--json]                 Inspect host runtimes, toolchains, and AMD GPU tiers
     inspect <model.gguf> [OPTS]    Inspect GGUF architecture, Spine/Expert footprint, and tokenizer
-    run                            Run local inference on a GGUF or .strx model (Phase 1B)
-    bench                          Benchmark prefill/decode throughput and cache hit rates (Phase 1B)
+    run <model.gguf> [OPTS]        Run local inference on a Dense GGUF model (CPU reference; GPU in Phase 1C)
+    bench <model.gguf> [OPTS]      Benchmark prefill/decode throughput and effective weight bandwidth
     pack                           Convert GGUF to 4KB-aligned .strx expert pack (Phase 3)
     serve                          Start OpenAI-compatible HTTP server (Phase 4)
     help                           Show this help message"
