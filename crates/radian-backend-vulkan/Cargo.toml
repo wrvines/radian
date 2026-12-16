@@ -1,0 +1,12 @@
+[package]
+name = "radian-backend-vulkan"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Vulkan Compute (SPIR-V) universal backend for RDNA 1-4, Vega (GCN 5), and Polaris (GCN 4)"
+
+[dependencies]
+radian-core = { workspace = true }
+radian-hal = { workspace = true }

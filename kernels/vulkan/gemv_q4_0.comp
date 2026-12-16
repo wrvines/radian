@@ -1,0 +1,53 @@
+#version 450
+
+// Radian Vulkan Compute Shader: Strict Tier 1-3 Q4_0 Decode GEMV (32-bit storage unpack).
+// Works on Polaris (gfx803), Vega (gfx900/906), and RDNA 1-4 without requiring 8/16-bit storage.
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform PushConstants {
+    uint rows;
+    uint cols;
+} pc;
+
+layout(std430, binding = 0) readonly buffer WeightsRaw { uint w_u32[]; };
+layout(std430, binding = 1) readonly buffer InputX { float x[]; };
+layout(std430, binding = 2) writeonly buffer OutputY { float y[]; };
+
+uint load_u8(uint byte_offset) {
+    uint word = w_u32[byte_offset >> 2];
+    uint shift = (byte_offset & 3u) * 8u;
+    return (word >> shift) & 0xffu;
+}
+
+float load_f16(uint byte_offset) {
+    uint bits = load_u8(byte_offset) | (load_u8(byte_offset + 1u) << 8);
+    return unpackHalf2x16(bits).x;
+}
+
+void main() {
+    uint row = gl_GlobalInvocationID.x;
+    if (row >= pc.rows) {
+        return;
+    }
+
+    uint num_blocks = pc.cols >> 5;
+    uint row_base = row * num_blocks * 18u;
+    float total = 0.0;
+
+    for (uint b = 0; b < num_blocks; ++b) {
+        uint blk = row_base + b * 18u;
+        float d = load_f16(blk);
+        uint x_base = b << 5;
+        float acc = 0.0;
+        for (uint j = 0; j < 16u; ++j) {
+            uint packed = load_u8(blk + 2u + j);
+            float lo = float(int(packed & 0x0fu) - 8);
+            float hi = float(int(packed >> 4) - 8);
+            acc += lo * x[x_base + j] + hi * x[x_base + j + 16u];
+        }
+        total += acc * d;
+    }
+
+    y[row] = total;
+}

@@ -8,7 +8,7 @@ The engine is written in **Rust** for the host runtime (scheduler, memory tierin
 
 **Primary model focus:** **Hybrid Linear-Attention + Sparse MoE** architectures (interleaved Gated DeltaNet + periodic Full/Sparse Attention + fine-grained MoE + shared experts + MTP, e.g., Qwen3-Next, Qwen4-35B-A3B, Qwen3.8-Flash-Next, Inkling 2 Mini), alongside **Dense Transformers** (Llama 3, Qwen 2.5/3, Mistral), **Standard MoE** (Qwen3-MoE, Mixtral), and **DeepSeek-style MoE** (MLA + MTP).
 
-**Current Milestone:** Phase 1 (Slice 1B complete) — `radian-formats`, `radian-backend-cpu` (FP32 + quantized `Q4_0`/`Q5_0`/`Q8_0`/`Q4_K`/`Q5_K`/`Q6_K`/`F16`/`BF16` oracle + Gated DeltaNet reference), `radian-models` (Dense Transformer runner for Llama 3 / Qwen 2.5 & 3 / Mistral), and `radian probe` / `inspect` / `run` / `bench`. Next up: **Slice 1C** (`radian-backend-hip` dynamic `libamdhip64.so` + native `gfx1030`/`gfx1031` Wave32 `dot4` `.hsaco` kernels, and `radian-backend-vulkan` SPIR-V backend).
+**Current Milestone:** Phase 1 complete (Slices 1A–1C) — `radian-formats`, `radian-backend-cpu` (FP32/quantized oracle + Gated DeltaNet reference), `radian-backend-hip` (dynamic `libamdhip64.so` + per-`gfx` `.hsaco` compiler/cache + Wave32 HIP kernels for `gfx1030`/`gfx1031`/RDNA 3/4), `radian-backend-vulkan` (Tier 1–3 GLSL → SPIR-V compiler/validator), `radian-models` (CPU + GPU-resident Dense Transformer runners), and `radian probe` / `inspect` / `run` / `bench` / `parity` / `verify-shaders`. Next up: **Phase 2** (Hybrid Linear-Attention Gated DeltaNet + MoE model runners, Unified Checkpointed State Manager, HIP Graph capture, and RDNA 2 `dot4` GEMV optimization).
 
 ### Reference Development & Test Host (`llmserver`)
 

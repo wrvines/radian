@@ -268,6 +268,10 @@ fn probe_amd_devices() -> Vec<DeviceCapabilities> {
             .or_else(|| pci_id.map(|id| format!("AMD GPU (PCI {id})")))
             .unwrap_or_else(|| "AMD GPU".to_string());
 
+        let pci_bus_id = fs::canonicalize(&dev_path)
+            .ok()
+            .and_then(|p| p.file_name().map(|s| s.to_string_lossy().into_owned()));
+
         let index = devices.len();
         devices.push(DeviceCapabilities {
             index,
@@ -283,6 +287,7 @@ fn probe_amd_devices() -> Vec<DeviceCapabilities> {
             infinity_cache_bytes,
             compute_units: kfd_info.and_then(|info| info.compute_units),
             pcie_link,
+            pci_bus_id,
             drm_card: Some(card_name),
         });
     }

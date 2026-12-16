@@ -1,0 +1,13 @@
+[package]
+name = "radian-backend-hip"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Dynamic HIP/ROCm compute backend for RDNA 2/3/4 GPUs in Radian"
+
+[dependencies]
+radian-core = { workspace = true }
+radian-formats = { workspace = true }
+radian-hal = { workspace = true }

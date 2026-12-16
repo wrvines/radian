@@ -12,6 +12,9 @@ name = "radian"
 path = "src/main.rs"
 
 [dependencies]
+radian-backend-cpu = { workspace = true }
+radian-backend-hip = { workspace = true }
+radian-backend-vulkan = { workspace = true }
 radian-core = { workspace = true }
 radian-formats = { workspace = true }
 radian-hal = { workspace = true }

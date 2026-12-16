@@ -9,5 +9,6 @@ description = "Explicit model runners (Dense, MoE, DeepSeek MLA, Hybrid DeltaNet
 
 [dependencies]
 radian-backend-cpu = { workspace = true }
+radian-backend-hip = { workspace = true }
 radian-core = { workspace = true }
 radian-formats = { workspace = true }

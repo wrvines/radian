@@ -1,13 +1,148 @@
+mod parity;
+
 use std::env;
 use std::io::{self, Write};
 use std::process::ExitCode;
 use std::time::Instant;
 
+use radian_backend_vulkan::compile_and_verify_shaders;
 use radian_formats::{BpeTokenizer, GgufFile};
 use radian_hal::probe::{format_bytes, probe_system, probe_to_json};
-use radian_models::{DenseModel, DenseState, Sampler, SamplingConfig};
+use radian_models::{DenseModel, DenseState, HipDenseModel, HipDenseState, Sampler, SamplingConfig};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CliBackend {
+    Auto,
+    Hip,
+    Cpu,
+}
+
+impl CliBackend {
+    fn parse(raw: &str) -> Option<Self> {
+        match raw.to_ascii_lowercase().as_str() {
+            "auto" => Some(Self::Auto),
+            "hip" | "rocm" | "gpu" => Some(Self::Hip),
+            "cpu" => Some(Self::Cpu),
+            _ => None,
+        }
+    }
+}
+
+enum Runner {
+    Hip {
+        model: HipDenseModel,
+        state: HipDenseState,
+    },
+    Cpu {
+        model: DenseModel,
+        state: DenseState,
+        threads: usize,
+    },
+}
+
+impl Runner {
+    fn build(
+        dense: DenseModel,
+        backend: CliBackend,
+        device_id: usize,
+        effective_ctx: usize,
+        threads: usize,
+    ) -> Result<(Self, String), String> {
+        let cfg = dense.config.clone();
+        match backend {
+            CliBackend::Cpu => {
+                let desc = format!("CPU backend ({threads} threads, ctx={effective_ctx})");
+                let state = DenseState::new(&cfg, effective_ctx);
+                Ok((
+                    Self::Cpu {
+                        model: dense,
+                        state,
+                        threads,
+                    },
+                    desc,
+                ))
+            }
+            CliBackend::Hip => {
+                let gpu_model = HipDenseModel::from_dense(dense, device_id)
+                    .map_err(|e| format!("HIP init failed on device {device_id}: {e}"))?;
+                let gpu_state = HipDenseState::new(&gpu_model.ctx, &cfg, effective_ctx)
+                    .map_err(|e| format!("HIP KV cache alloc failed: {e}"))?;
+                let desc = format!(
+                    "HIP GPU [{}] {} ({}, {} VRAM weights, ctx={effective_ctx})",
+                    gpu_model.ctx.device_id(),
+                    gpu_model.ctx.device_name(),
+                    gpu_model.ctx.gfx_target(),
+                    format_bytes(gpu_model.vram_weight_bytes() as u64)
+                );
+                Ok((
+                    Self::Hip {
+                        model: gpu_model,
+                        state: gpu_state,
+                    },
+                    desc,
+                ))
+            }
+            CliBackend::Auto => {
+                let probe = probe_system();
+                if probe.hip_runtime_found && !probe.devices.is_empty() {
+                    match HipDenseModel::from_dense(dense.clone(), device_id) {
+                        Ok(gpu_model) => {
+                            let gpu_state = HipDenseState::new(&gpu_model.ctx, &cfg, effective_ctx)
+                                .map_err(|e| format!("HIP KV cache alloc failed: {e}"))?;
+                            let desc = format!(
+                                "HIP GPU [{}] {} ({}, {} VRAM weights, ctx={effective_ctx})",
+                                gpu_model.ctx.device_id(),
+                                gpu_model.ctx.device_name(),
+                                gpu_model.ctx.gfx_target(),
+                                format_bytes(gpu_model.vram_weight_bytes() as u64)
+                            );
+                            return Ok((
+                                Self::Hip {
+                                    model: gpu_model,
+                                    state: gpu_state,
+                                },
+                                desc,
+                            ));
+                        }
+                        Err(err) => {
+                            eprintln!("note: HIP auto-select fell back to CPU ({err})");
+                        }
+                    }
+                }
+                let desc = format!("CPU backend ({threads} threads, ctx={effective_ctx})");
+                let state = DenseState::new(&cfg, effective_ctx);
+                Ok((
+                    Self::Cpu {
+                        model: dense,
+                        state,
+                        threads,
+                    },
+                    desc,
+                ))
+            }
+        }
+    }
+
+    fn forward_token(&mut self, token_id: u32, pos: usize) -> radian_core::Result<&[f32]> {
+        match self {
+            Self::Hip { model, state } => model.forward_token(state, token_id, pos),
+            Self::Cpu {
+                model,
+                state,
+                threads,
+            } => model.forward_token(state, token_id, pos, *threads),
+        }
+    }
+
+    fn weight_bytes(&self) -> usize {
+        match self {
+            Self::Hip { model, .. } => model.vram_weight_bytes(),
+            Self::Cpu { model, .. } => model.weight_bytes(),
+        }
+    }
+}
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
@@ -28,6 +163,8 @@ fn main() -> ExitCode {
         Some("inspect") => run_inspect(&args[1..]),
         Some("run") => run_infer(&args[1..]),
         Some("bench") => run_bench(&args[1..]),
+        Some("parity") => run_parity_cmd(&args[1..]),
+        Some("verify-shaders") => run_verify_shaders(),
         Some("pack") => {
             eprintln!("radian: .strx packer scheduled for Phase 3 (see docs/architecture.md)");
             ExitCode::from(2)
@@ -109,8 +246,82 @@ fn run_probe(as_json: bool) {
         if let Some(link) = &dev.pcie_link {
             println!("      PCIe Link  : {link}");
         }
+        if let Some(bus) = &dev.pci_bus_id {
+            println!("      PCI Bus    : {bus}");
+        }
         if let Some(card) = &dev.drm_card {
             println!("      DRM Node   : /dev/dri/{card}");
+        }
+    }
+}
+
+fn run_parity_cmd(args: &[String]) -> ExitCode {
+    let mut device_id: usize = 0;
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == "--device" || args[i] == "-d" {
+            if let Some(val) = args.get(i + 1).and_then(|s| s.parse().ok()) {
+                device_id = val;
+                i += 2;
+                continue;
+            }
+        }
+        i += 1;
+    }
+
+    println!("Radian GPU vs. CPU Oracle Parity Suite (device {device_id})");
+    match parity::run_hip_parity(device_id) {
+        Ok((dev_name, gfx, checks)) => {
+            println!("Target: [{device_id}] {dev_name} ({gfx})\n");
+            let mut all_ok = true;
+            for chk in &checks {
+                let status = if chk.passed { "PASS" } else { "FAIL" };
+                println!(
+                    "  [{status}] {:<20} max_abs_err={:.6e}  cosine_sim={:.7}",
+                    chk.name, chk.max_abs_err, chk.cosine_sim
+                );
+                if !chk.passed {
+                    all_ok = false;
+                }
+            }
+            if all_ok {
+                println!("\nAll {} HIP Wave32 kernels passed parity!", checks.len());
+                ExitCode::SUCCESS
+            } else {
+                eprintln!("\nOne or more HIP kernels failed parity!");
+                ExitCode::FAILURE
+            }
+        }
+        Err(err) => {
+            eprintln!("radian parity: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run_verify_shaders() -> ExitCode {
+    println!("Radian Vulkan SPIR-V Tier 1-3 Shader Verification");
+    match compile_and_verify_shaders() {
+        Ok(compiled) => {
+            for s in &compiled {
+                let val_tag = if s.validated_with_spirv_val {
+                    "spirv-val=ok"
+                } else {
+                    "spirv-val=skipped"
+                };
+                println!(
+                    "  [PASS] {:<14} {} bytes ({val_tag}) -> {}",
+                    s.name,
+                    s.spv_bytes,
+                    s.spv_path.display()
+                );
+            }
+            println!("\nCompiled {} Vulkan compute shaders cleanly.", compiled.len());
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("radian verify-shaders: {err}");
+            ExitCode::FAILURE
         }
     }
 }
@@ -269,7 +480,7 @@ fn run_inspect(args: &[String]) -> ExitCode {
 fn run_infer(args: &[String]) -> ExitCode {
     let Some(path) = args.first() else {
         eprintln!(
-            "usage: radian run <model.gguf> --prompt \"text\" [--max-tokens 64] [--temp 0.0] [--ctx 2048] [--threads N]"
+            "usage: radian run <model.gguf> --prompt \"text\" [--backend auto|hip|cpu] [--device 0] [--max-tokens 64] [--temp 0.0] [--ctx 2048]"
         );
         return ExitCode::from(2);
     };
@@ -278,6 +489,8 @@ fn run_infer(args: &[String]) -> ExitCode {
     let mut max_tokens: usize = 64;
     let mut ctx_len: usize = 2048;
     let mut threads = default_threads();
+    let mut backend = CliBackend::Auto;
+    let mut device_id: usize = 0;
     let mut sampling = SamplingConfig::default();
 
     let mut i = 1;
@@ -286,6 +499,20 @@ fn run_infer(args: &[String]) -> ExitCode {
             "--prompt" | "-p" => {
                 if let Some(val) = args.get(i + 1) {
                     prompt = val.clone();
+                    i += 2;
+                    continue;
+                }
+            }
+            "--backend" | "-b" => {
+                if let Some(val) = args.get(i + 1).and_then(|s| CliBackend::parse(s)) {
+                    backend = val;
+                    i += 2;
+                    continue;
+                }
+            }
+            "--device" | "-d" => {
+                if let Some(val) = args.get(i + 1).and_then(|s| s.parse().ok()) {
+                    device_id = val;
                     i += 2;
                     continue;
                 }
@@ -359,19 +586,27 @@ fn run_infer(args: &[String]) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let model = match DenseModel::load_gguf(path, &gguf) {
+    let dense = match DenseModel::load_gguf(path, &gguf) {
         Ok(m) => m,
         Err(err) => {
             eprintln!("radian run: model load error: {err}");
             return ExitCode::FAILURE;
         }
     };
+    let arch_name = dense.arch_name.clone();
+    let effective_ctx = ctx_len.min(dense.config.max_context_len.max(1));
+
+    let (mut runner, backend_desc) =
+        match Runner::build(dense, backend, device_id, effective_ctx, threads) {
+            Ok(pair) => pair,
+            Err(err) => {
+                eprintln!("radian run: {err}");
+                return ExitCode::FAILURE;
+            }
+        };
     let load_secs = load_start.elapsed().as_secs_f64();
 
-    let effective_ctx = ctx_len.min(model.config.max_context_len.max(1));
-    let mut state = DenseState::new(&model.config, effective_ctx);
     let mut sampler = Sampler::new(sampling);
-
     let prompt_tokens = tokenizer.encode(&prompt, true);
     if prompt_tokens.is_empty() {
         eprintln!("radian run: prompt produced 0 tokens");
@@ -379,17 +614,15 @@ fn run_infer(args: &[String]) -> ExitCode {
     }
 
     eprintln!(
-        "Loaded {} ({}, {}) in {:.2}s | CPU backend ({threads} threads, ctx={effective_ctx})",
+        "Loaded {} ({arch_name}) in {:.2}s | {backend_desc}",
         gguf.model_name().unwrap_or(path),
-        model.arch_name,
-        format_bytes(model.weight_bytes() as u64),
         load_secs
     );
 
     let pp_start = Instant::now();
     let mut next_token = 0_u32;
     for (pos, &tok) in prompt_tokens.iter().enumerate() {
-        match model.forward_token(&mut state, tok, pos, threads) {
+        match runner.forward_token(tok, pos) {
             Ok(logits) => {
                 if pos + 1 == prompt_tokens.len() {
                     next_token = sampler.sample(logits);
@@ -427,7 +660,7 @@ fn run_infer(args: &[String]) -> ExitCode {
         }
         prev_decoded = full_decoded;
 
-        match model.forward_token(&mut state, next_token, pos, threads) {
+        match runner.forward_token(next_token, pos) {
             Ok(logits) => next_token = sampler.sample(logits),
             Err(err) => {
                 eprintln!("\nradian run: decode failed at pos {pos}: {err}");
@@ -463,7 +696,7 @@ fn run_infer(args: &[String]) -> ExitCode {
 fn run_bench(args: &[String]) -> ExitCode {
     let Some(path) = args.first() else {
         eprintln!(
-            "usage: radian bench <model.gguf> [--pp 32] [--tg 16] [--ctx 2048] [--threads N]"
+            "usage: radian bench <model.gguf> [--backend auto|hip|cpu] [--device 0] [--pp 32] [--tg 16] [--ctx 2048]"
         );
         return ExitCode::from(2);
     };
@@ -472,10 +705,26 @@ fn run_bench(args: &[String]) -> ExitCode {
     let mut tg_tokens: usize = 16;
     let mut ctx_len: usize = 2048;
     let mut threads = default_threads();
+    let mut backend = CliBackend::Auto;
+    let mut device_id: usize = 0;
 
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
+            "--backend" | "-b" => {
+                if let Some(val) = args.get(i + 1).and_then(|s| CliBackend::parse(s)) {
+                    backend = val;
+                    i += 2;
+                    continue;
+                }
+            }
+            "--device" | "-d" => {
+                if let Some(val) = args.get(i + 1).and_then(|s| s.parse().ok()) {
+                    device_id = val;
+                    i += 2;
+                    continue;
+                }
+            }
             "--pp" => {
                 if let Some(val) = args.get(i + 1).and_then(|s| s.parse().ok()) {
                     pp_tokens = val;
@@ -516,26 +765,36 @@ fn run_bench(args: &[String]) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let model = match DenseModel::load_gguf(path, &gguf) {
+    let dense = match DenseModel::load_gguf(path, &gguf) {
         Ok(m) => m,
         Err(err) => {
             eprintln!("radian bench: model load error: {err}");
             return ExitCode::FAILURE;
         }
     };
-
+    let arch_name = dense.arch_name.clone();
+    let vocab_size = dense.config.vocab_size.max(2);
     let effective_ctx = ctx_len
         .max(pp_tokens + tg_tokens + 1)
-        .min(model.config.max_context_len.max(1));
-    let mut state = DenseState::new(&model.config, effective_ctx);
+        .min(dense.config.max_context_len.max(1));
+
+    let (mut runner, backend_desc) =
+        match Runner::build(dense, backend, device_id, effective_ctx, threads) {
+            Ok(pair) => pair,
+            Err(err) => {
+                eprintln!("radian bench: {err}");
+                return ExitCode::FAILURE;
+            }
+        };
+
     let mut sampler = Sampler::new(SamplingConfig::default());
-    let weight_gib = model.weight_bytes() as f64 / (1024.0 * 1024.0 * 1024.0);
+    let weight_gib = runner.weight_bytes() as f64 / (1024.0 * 1024.0 * 1024.0);
 
     let pp_start = Instant::now();
     let mut next_tok = 1_u32;
     for pos in 0..pp_tokens {
-        let tok = ((pos % model.config.vocab_size.max(2)) as u32).max(1);
-        match model.forward_token(&mut state, tok, pos, threads) {
+        let tok = ((pos % vocab_size) as u32).max(1);
+        match runner.forward_token(tok, pos) {
             Ok(logits) => next_tok = sampler.sample(logits),
             Err(err) => {
                 eprintln!("radian bench: pp failed: {err}");
@@ -548,7 +807,7 @@ fn run_bench(args: &[String]) -> ExitCode {
     let tg_start = Instant::now();
     for step in 0..tg_tokens {
         let pos = pp_tokens + step;
-        match model.forward_token(&mut state, next_tok, pos, threads) {
+        match runner.forward_token(next_tok, pos) {
             Ok(logits) => next_tok = sampler.sample(logits),
             Err(err) => {
                 eprintln!("radian bench: tg failed: {err}");
@@ -570,12 +829,12 @@ fn run_bench(args: &[String]) -> ExitCode {
     };
     let eff_bw = tg_tps * weight_gib;
 
-    println!("Radian Benchmark (v{VERSION}, CPU {threads} threads)");
+    println!("Radian Benchmark (v{VERSION})");
+    println!("Target: {backend_desc}");
     println!(
-        "Model : {} ({}, {})",
+        "Model : {} ({arch_name}, {})",
         gguf.model_name().unwrap_or(path),
-        model.arch_name,
-        format_bytes(model.weight_bytes() as u64)
+        format_bytes(runner.weight_bytes() as u64)
     );
     println!("  pp{pp_tokens:<4}: {pp_tps:.2} tok/s ({pp_secs:.2}s)");
     println!("  tg{tg_tokens:<4}: {tg_tps:.2} tok/s ({tg_secs:.2}s, ~{eff_bw:.2} GiB/s weight BW)");
@@ -600,8 +859,10 @@ USAGE:
 COMMANDS:
     probe [--json]                 Inspect host runtimes, toolchains, and AMD GPU tiers
     inspect <model.gguf> [OPTS]    Inspect GGUF architecture, Spine/Expert footprint, and tokenizer
-    run <model.gguf> [OPTS]        Run local inference on a Dense GGUF model (CPU reference; GPU in Phase 1C)
-    bench <model.gguf> [OPTS]      Benchmark prefill/decode throughput and effective weight bandwidth
+    run <model.gguf> [OPTS]        Run Dense GGUF inference (--backend auto|hip|cpu --device N)
+    bench <model.gguf> [OPTS]      Benchmark prefill/decode throughput (--backend auto|hip|cpu)
+    parity [--device N]            Verify HIP GPU kernels against CPU FP32 golden oracle
+    verify-shaders                 Compile & validate Vulkan Tier 1-3 GLSL shaders via glslc
     pack                           Convert GGUF to 4KB-aligned .strx expert pack (Phase 3)
     serve                          Start OpenAI-compatible HTTP server (Phase 4)
     help                           Show this help message"

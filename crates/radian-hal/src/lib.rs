@@ -75,6 +75,7 @@ pub struct DeviceCapabilities {
     pub infinity_cache_bytes: Option<u64>,
     pub compute_units: Option<u32>,
     pub pcie_link: Option<String>,
+    pub pci_bus_id: Option<String>,
     pub drm_card: Option<String>,
 }
 

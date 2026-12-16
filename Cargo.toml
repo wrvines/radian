@@ -5,6 +5,8 @@ members = [
     "crates/radian-hal",
     "crates/radian-formats",
     "crates/radian-backend-cpu",
+    "crates/radian-backend-hip",
+    "crates/radian-backend-vulkan",
     "crates/radian-models",
     "crates/radian-cli",
 ]
@@ -22,4 +24,6 @@ radian-core = { path = "crates/radian-core" }
 radian-hal = { path = "crates/radian-hal" }
 radian-formats = { path = "crates/radian-formats" }
 radian-backend-cpu = { path = "crates/radian-backend-cpu" }
+radian-backend-hip = { path = "crates/radian-backend-hip" }
+radian-backend-vulkan = { path = "crates/radian-backend-vulkan" }
 radian-models = { path = "crates/radian-models" }
