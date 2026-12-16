@@ -1,0 +1,53 @@
+#version 450
+
+// Radian Vulkan Compute Shader: Strict Tier 1-3 FP32 Multi-Head Gated DeltaNet Decode Step.
+// Compatible with RDNA 1-4 (Wave32), Vega/GCN 5 (Wave64), and Polaris/GCN 4 (gfx803).
+// Uses zero optional FP16/int8/coopmat extensions.
+
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform PushConstants {
+    uint num_heads;
+    uint dk;
+    uint dv;
+} pc;
+
+layout(std430, binding = 0) buffer States { float states[]; };
+layout(std430, binding = 1) writeonly buffer Out { float out_y[]; };
+layout(std430, binding = 2) readonly buffer Queries { float q[]; };
+layout(std430, binding = 3) readonly buffer Keys { float k[]; };
+layout(std430, binding = 4) readonly buffer Values { float v[]; };
+layout(std430, binding = 5) readonly buffer Decays { float decays[]; };
+layout(std430, binding = 6) readonly buffer Betas { float betas[]; };
+
+void main() {
+    uint h = gl_WorkGroupID.y;
+    uint j = gl_GlobalInvocationID.x;
+    if (h >= pc.num_heads || j >= pc.dv) {
+        return;
+    }
+
+    uint qk_base = h * pc.dk;
+    uint v_base = h * pc.dv;
+    uint s_base = h * pc.dk * pc.dv;
+    float decay = decays[h];
+    float beta = betas[h];
+
+    float pred = 0.0;
+    for (uint i = 0; i < pc.dk; ++i) {
+        uint idx = s_base + i * pc.dv + j;
+        float s = states[idx] * decay;
+        states[idx] = s;
+        pred += s * k[qk_base + i];
+    }
+
+    float err = beta * (v[v_base + j] - pred);
+    float o = 0.0;
+    for (uint i = 0; i < pc.dk; ++i) {
+        uint idx = s_base + i * pc.dv + j;
+        float s = states[idx] + err * k[qk_base + i];
+        states[idx] = s;
+        o += s * q[qk_base + i];
+    }
+    out_y[v_base + j] = o;
+}

@@ -12,3 +12,4 @@ radian-backend-cpu = { workspace = true }
 radian-backend-hip = { workspace = true }
 radian-core = { workspace = true }
 radian-formats = { workspace = true }
+radian-state = { workspace = true }

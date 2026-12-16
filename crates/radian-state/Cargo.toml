@@ -1,0 +1,11 @@
+[package]
+name = "radian-state"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Unified hybrid inference state manager: Paged KV blocks, Gated DeltaNet slabs, and checkpoint/rollback ring"
+
+[dependencies]
+radian-core = { workspace = true }

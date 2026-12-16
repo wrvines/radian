@@ -6,11 +6,15 @@ pub type HipError = c_int;
 pub type HipModule = *mut c_void;
 pub type HipFunction = *mut c_void;
 pub type HipStream = *mut c_void;
+pub type HipGraph = *mut c_void;
+pub type HipGraphExec = *mut c_void;
 
 pub const HIP_SUCCESS: HipError = 0;
 pub const HIP_MEMCPY_HOST_TO_DEVICE: c_int = 1;
 pub const HIP_MEMCPY_DEVICE_TO_HOST: c_int = 2;
 pub const HIP_MEMCPY_DEVICE_TO_DEVICE: c_int = 3;
+/// `hipStreamCaptureModeGlobal = 0`.
+pub const HIP_STREAM_CAPTURE_MODE_GLOBAL: c_int = 0;
 
 type FnHipInit = unsafe extern "C" fn(c_uint) -> HipError;
 type FnHipGetDeviceCount = unsafe extern "C" fn(*mut c_int) -> HipError;
@@ -20,8 +24,26 @@ type FnHipDeviceGetPciBusId = unsafe extern "C" fn(*mut c_char, c_int, c_int) ->
 type FnHipMalloc = unsafe extern "C" fn(*mut *mut c_void, usize) -> HipError;
 type FnHipFree = unsafe extern "C" fn(*mut c_void) -> HipError;
 type FnHipMemcpy = unsafe extern "C" fn(*mut c_void, *const c_void, usize, c_int) -> HipError;
+type FnHipMemcpyAsync =
+    unsafe extern "C" fn(*mut c_void, *const c_void, usize, c_int, HipStream) -> HipError;
 type FnHipMemset = unsafe extern "C" fn(*mut c_void, c_int, usize) -> HipError;
+type FnHipMemsetAsync = unsafe extern "C" fn(*mut c_void, c_int, usize, HipStream) -> HipError;
 type FnHipDeviceSynchronize = unsafe extern "C" fn() -> HipError;
+type FnHipStreamCreate = unsafe extern "C" fn(*mut HipStream) -> HipError;
+type FnHipStreamDestroy = unsafe extern "C" fn(HipStream) -> HipError;
+type FnHipStreamSynchronize = unsafe extern "C" fn(HipStream) -> HipError;
+type FnHipStreamBeginCapture = unsafe extern "C" fn(HipStream, c_int) -> HipError;
+type FnHipStreamEndCapture = unsafe extern "C" fn(HipStream, *mut HipGraph) -> HipError;
+type FnHipGraphInstantiate = unsafe extern "C" fn(
+    *mut HipGraphExec,
+    HipGraph,
+    *mut *mut c_void,
+    *mut c_char,
+    usize,
+) -> HipError;
+type FnHipGraphLaunch = unsafe extern "C" fn(HipGraphExec, HipStream) -> HipError;
+type FnHipGraphExecDestroy = unsafe extern "C" fn(HipGraphExec) -> HipError;
+type FnHipGraphDestroy = unsafe extern "C" fn(HipGraph) -> HipError;
 type FnHipModuleLoad = unsafe extern "C" fn(*mut HipModule, *const c_char) -> HipError;
 type FnHipModuleUnload = unsafe extern "C" fn(HipModule) -> HipError;
 type FnHipModuleGetFunction =
@@ -41,6 +63,16 @@ type FnHipModuleLaunchKernel = unsafe extern "C" fn(
 ) -> HipError;
 type FnHipGetErrorString = unsafe extern "C" fn(HipError) -> *const c_char;
 
+/// Optional HIP Graph capture/replay function table (loaded dynamically when supported).
+pub struct HipGraphApi {
+    pub stream_begin_capture: FnHipStreamBeginCapture,
+    pub stream_end_capture: FnHipStreamEndCapture,
+    pub graph_instantiate: FnHipGraphInstantiate,
+    pub graph_launch: FnHipGraphLaunch,
+    pub graph_exec_destroy: FnHipGraphExecDestroy,
+    pub graph_destroy: FnHipGraphDestroy,
+}
+
 /// Dynamically loaded `libamdhip64.so` runtime table (zero compile-time ROCm link dependency).
 pub struct HipApi {
     #[cfg(target_os = "linux")]
@@ -53,8 +85,14 @@ pub struct HipApi {
     pub hip_malloc: FnHipMalloc,
     pub hip_free: FnHipFree,
     pub hip_memcpy: FnHipMemcpy,
+    pub hip_memcpy_async: Option<FnHipMemcpyAsync>,
     pub hip_memset: FnHipMemset,
+    pub hip_memset_async: Option<FnHipMemsetAsync>,
     pub hip_device_synchronize: FnHipDeviceSynchronize,
+    pub hip_stream_create: Option<FnHipStreamCreate>,
+    pub hip_stream_destroy: Option<FnHipStreamDestroy>,
+    pub hip_stream_synchronize: Option<FnHipStreamSynchronize>,
+    pub graph: Option<HipGraphApi>,
     pub hip_module_load: FnHipModuleLoad,
     pub hip_module_unload: FnHipModuleUnload,
     pub hip_module_get_function: FnHipModuleGetFunction,
@@ -115,6 +153,17 @@ impl HipApi {
         }
 
         unsafe {
+            let graph = (|| -> Option<HipGraphApi> {
+                Some(HipGraphApi {
+                    stream_begin_capture: try_load_sym(lib_handle, "hipStreamBeginCapture")?,
+                    stream_end_capture: try_load_sym(lib_handle, "hipStreamEndCapture")?,
+                    graph_instantiate: try_load_sym(lib_handle, "hipGraphInstantiate")?,
+                    graph_launch: try_load_sym(lib_handle, "hipGraphLaunch")?,
+                    graph_exec_destroy: try_load_sym(lib_handle, "hipGraphExecDestroy")?,
+                    graph_destroy: try_load_sym(lib_handle, "hipGraphDestroy")?,
+                })
+            })();
+
             let api = Self {
                 lib_handle,
                 hip_init: load_sym(lib_handle, "hipInit")?,
@@ -125,8 +174,14 @@ impl HipApi {
                 hip_malloc: load_sym(lib_handle, "hipMalloc")?,
                 hip_free: load_sym(lib_handle, "hipFree")?,
                 hip_memcpy: load_sym(lib_handle, "hipMemcpy")?,
+                hip_memcpy_async: try_load_sym(lib_handle, "hipMemcpyAsync"),
                 hip_memset: load_sym(lib_handle, "hipMemset")?,
+                hip_memset_async: try_load_sym(lib_handle, "hipMemsetAsync"),
                 hip_device_synchronize: load_sym(lib_handle, "hipDeviceSynchronize")?,
+                hip_stream_create: try_load_sym(lib_handle, "hipStreamCreate"),
+                hip_stream_destroy: try_load_sym(lib_handle, "hipStreamDestroy"),
+                hip_stream_synchronize: try_load_sym(lib_handle, "hipStreamSynchronize"),
+                graph,
                 hip_module_load: load_sym(lib_handle, "hipModuleLoad")?,
                 hip_module_unload: load_sym(lib_handle, "hipModuleUnload")?,
                 hip_module_get_function: load_sym(lib_handle, "hipModuleGetFunction")?,
@@ -175,14 +230,18 @@ impl Drop for HipApi {
 }
 
 #[cfg(target_os = "linux")]
-unsafe fn load_sym<T>(handle: *mut c_void, name: &str) -> Result<T> {
-    let cname = CString::new(name)
-        .map_err(|_| RadianError::BackendUnavailable(format!("invalid symbol name '{name}'")))?;
+unsafe fn try_load_sym<T>(handle: *mut c_void, name: &str) -> Option<T> {
+    let cname = CString::new(name).ok()?;
     let ptr = dl::dlsym(handle, cname.as_ptr());
     if ptr.is_null() {
-        return Err(RadianError::BackendUnavailable(format!(
-            "missing symbol '{name}' in libamdhip64.so"
-        )));
+        return None;
     }
-    Ok(std::mem::transmute_copy(&ptr))
+    Some(std::mem::transmute_copy(&ptr))
+}
+
+#[cfg(target_os = "linux")]
+unsafe fn load_sym<T>(handle: *mut c_void, name: &str) -> Result<T> {
+    try_load_sym(handle, name).ok_or_else(|| {
+        RadianError::BackendUnavailable(format!("missing symbol '{name}' in libamdhip64.so"))
+    })
 }

@@ -6,10 +6,12 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 use radian_backend_vulkan::compile_and_verify_shaders;
+use radian_core::ModelFamily;
 use radian_formats::{BpeTokenizer, GgufFile};
 use radian_hal::probe::{format_bytes, probe_system, probe_to_json};
 use radian_models::{
-    DenseModel, DenseState, HipDenseModel, HipDenseState, Sampler, SamplingConfig,
+    DenseModel, DenseState, HipDenseModel, HipDenseState, HipHybridModel, HipHybridState,
+    HybridModel, HybridState, Sampler, SamplingConfig,
 };
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -32,56 +34,124 @@ impl CliBackend {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+struct RunnerOptions {
+    backend: CliBackend,
+    device_id: usize,
+    ctx_len: usize,
+    threads: usize,
+    use_graph: bool,
+    use_dot4: bool,
+}
+
 enum Runner {
-    Hip {
+    HipDense {
         model: Box<HipDenseModel>,
         state: Box<HipDenseState>,
+        use_graph: bool,
     },
-    Cpu {
+    CpuDense {
         model: Box<DenseModel>,
         state: Box<DenseState>,
         threads: usize,
     },
+    HipHybrid {
+        model: Box<HipHybridModel>,
+        state: Box<HipHybridState>,
+    },
+    CpuHybrid {
+        model: Box<HybridModel>,
+        state: Box<HybridState>,
+        threads: usize,
+    },
+}
+
+struct LoadedRunner {
+    runner: Runner,
+    backend_desc: String,
+    arch_name: String,
+    vocab_size: usize,
+    effective_ctx: usize,
 }
 
 impl Runner {
-    fn build(
+    fn load(path: &str, gguf: &GgufFile, opts: RunnerOptions) -> Result<LoadedRunner, String> {
+        let cfg = gguf
+            .extract_model_config()
+            .map_err(|e| format!("failed to parse model config: {e}"))?;
+        let effective_ctx = opts.ctx_len.min(cfg.max_context_len.max(1));
+        let vocab_size = cfg.vocab_size.max(2);
+
+        if cfg.family == ModelFamily::Dense {
+            let dense =
+                DenseModel::load_gguf(path, gguf).map_err(|e| format!("model load error: {e}"))?;
+            let arch_name = dense.arch_name.clone();
+            let (runner, backend_desc) = Self::build_dense(dense, opts, effective_ctx)?;
+            Ok(LoadedRunner {
+                runner,
+                backend_desc,
+                arch_name,
+                vocab_size,
+                effective_ctx,
+            })
+        } else {
+            let hybrid = HybridModel::load_gguf(path, gguf)
+                .map_err(|e| format!("hybrid/MoE model load error: {e}"))?;
+            let arch_name = hybrid.arch_name.clone();
+            let (runner, backend_desc) = Self::build_hybrid(hybrid, opts, effective_ctx)?;
+            Ok(LoadedRunner {
+                runner,
+                backend_desc,
+                arch_name,
+                vocab_size,
+                effective_ctx,
+            })
+        }
+    }
+
+    fn build_dense(
         dense: DenseModel,
-        backend: CliBackend,
-        device_id: usize,
+        opts: RunnerOptions,
         effective_ctx: usize,
-        threads: usize,
     ) -> Result<(Self, String), String> {
         let cfg = dense.config.clone();
-        match backend {
+        match opts.backend {
             CliBackend::Cpu => {
-                let desc = format!("CPU backend ({threads} threads, ctx={effective_ctx})");
+                let desc = format!(
+                    "CPU backend ({} threads, ctx={effective_ctx})",
+                    opts.threads
+                );
                 let state = DenseState::new(&cfg, effective_ctx);
                 Ok((
-                    Self::Cpu {
+                    Self::CpuDense {
                         model: Box::new(dense),
                         state: Box::new(state),
-                        threads,
+                        threads: opts.threads,
                     },
                     desc,
                 ))
             }
             CliBackend::Hip => {
-                let gpu_model = HipDenseModel::from_dense(dense, device_id)
-                    .map_err(|e| format!("HIP init failed on device {device_id}: {e}"))?;
+                let mut gpu_model = HipDenseModel::from_dense(dense, opts.device_id)
+                    .map_err(|e| format!("HIP init failed on device {}: {e}", opts.device_id))?;
+                gpu_model.use_dot4 = opts.use_dot4;
+                let graph_active = opts.use_graph && gpu_model.ctx.supports_graph_capture();
                 let gpu_state = HipDenseState::new(&gpu_model.ctx, &cfg, effective_ctx)
                     .map_err(|e| format!("HIP KV cache alloc failed: {e}"))?;
                 let desc = format!(
-                    "HIP GPU [{}] {} ({}, {} VRAM weights, ctx={effective_ctx})",
+                    "HIP GPU [{}] {} ({}, {} VRAM weights, dot4={}, graph={}, ctx={effective_ctx})",
                     gpu_model.ctx.device_id(),
                     gpu_model.ctx.device_name(),
                     gpu_model.ctx.gfx_target(),
-                    format_bytes(gpu_model.vram_weight_bytes() as u64)
+                    format_bytes(gpu_model.vram_weight_bytes() as u64),
+                    yes_no(opts.use_dot4),
+                    yes_no(graph_active),
                 );
                 Ok((
-                    Self::Hip {
+                    Self::HipDense {
                         model: Box::new(gpu_model),
                         state: Box::new(gpu_state),
+                        use_graph: graph_active,
                     },
                     desc,
                 ))
@@ -89,21 +159,27 @@ impl Runner {
             CliBackend::Auto => {
                 let probe = probe_system();
                 if probe.hip_runtime_found && !probe.devices.is_empty() {
-                    match HipDenseModel::from_dense(dense.clone(), device_id) {
-                        Ok(gpu_model) => {
+                    match HipDenseModel::from_dense(dense.clone(), opts.device_id) {
+                        Ok(mut gpu_model) => {
+                            gpu_model.use_dot4 = opts.use_dot4;
+                            let graph_active =
+                                opts.use_graph && gpu_model.ctx.supports_graph_capture();
                             let gpu_state = HipDenseState::new(&gpu_model.ctx, &cfg, effective_ctx)
                                 .map_err(|e| format!("HIP KV cache alloc failed: {e}"))?;
                             let desc = format!(
-                                "HIP GPU [{}] {} ({}, {} VRAM weights, ctx={effective_ctx})",
+                                "HIP GPU [{}] {} ({}, {} VRAM weights, dot4={}, graph={}, ctx={effective_ctx})",
                                 gpu_model.ctx.device_id(),
                                 gpu_model.ctx.device_name(),
                                 gpu_model.ctx.gfx_target(),
-                                format_bytes(gpu_model.vram_weight_bytes() as u64)
+                                format_bytes(gpu_model.vram_weight_bytes() as u64),
+                                yes_no(opts.use_dot4),
+                                yes_no(graph_active),
                             );
                             return Ok((
-                                Self::Hip {
+                                Self::HipDense {
                                     model: Box::new(gpu_model),
                                     state: Box::new(gpu_state),
+                                    use_graph: graph_active,
                                 },
                                 desc,
                             ));
@@ -113,13 +189,110 @@ impl Runner {
                         }
                     }
                 }
-                let desc = format!("CPU backend ({threads} threads, ctx={effective_ctx})");
+                let desc = format!(
+                    "CPU backend ({} threads, ctx={effective_ctx})",
+                    opts.threads
+                );
                 let state = DenseState::new(&cfg, effective_ctx);
                 Ok((
-                    Self::Cpu {
+                    Self::CpuDense {
                         model: Box::new(dense),
                         state: Box::new(state),
-                        threads,
+                        threads: opts.threads,
+                    },
+                    desc,
+                ))
+            }
+        }
+    }
+
+    fn build_hybrid(
+        hybrid: HybridModel,
+        opts: RunnerOptions,
+        effective_ctx: usize,
+    ) -> Result<(Self, String), String> {
+        let family = hybrid.config.family;
+        match opts.backend {
+            CliBackend::Cpu => {
+                let desc = format!(
+                    "CPU {family:?} backend ({} threads, ctx={effective_ctx})",
+                    opts.threads
+                );
+                let state = HybridState::new(&hybrid, effective_ctx, 4)
+                    .map_err(|e| format!("HybridState alloc failed: {e}"))?;
+                Ok((
+                    Self::CpuHybrid {
+                        model: Box::new(hybrid),
+                        state: Box::new(state),
+                        threads: opts.threads,
+                    },
+                    desc,
+                ))
+            }
+            CliBackend::Hip => {
+                let mut gpu_model =
+                    HipHybridModel::from_hybrid(hybrid, opts.device_id).map_err(|e| {
+                        format!("HIP Hybrid init failed on device {}: {e}", opts.device_id)
+                    })?;
+                gpu_model.use_dot4 = opts.use_dot4;
+                let gpu_state = HipHybridState::new(&gpu_model, effective_ctx)
+                    .map_err(|e| format!("HIP HybridState alloc failed: {e}"))?;
+                let desc = format!(
+                    "HIP GPU [{}] {} ({}, {family:?}, {} VRAM weights, dot4={}, ctx={effective_ctx})",
+                    gpu_model.ctx.device_id(),
+                    gpu_model.ctx.device_name(),
+                    gpu_model.ctx.gfx_target(),
+                    format_bytes(gpu_model.vram_weight_bytes() as u64),
+                    yes_no(opts.use_dot4),
+                );
+                Ok((
+                    Self::HipHybrid {
+                        model: Box::new(gpu_model),
+                        state: Box::new(gpu_state),
+                    },
+                    desc,
+                ))
+            }
+            CliBackend::Auto => {
+                let probe = probe_system();
+                if probe.hip_runtime_found && !probe.devices.is_empty() {
+                    match HipHybridModel::from_hybrid(hybrid.clone(), opts.device_id) {
+                        Ok(mut gpu_model) => {
+                            gpu_model.use_dot4 = opts.use_dot4;
+                            let gpu_state = HipHybridState::new(&gpu_model, effective_ctx)
+                                .map_err(|e| format!("HIP HybridState alloc failed: {e}"))?;
+                            let desc = format!(
+                                "HIP GPU [{}] {} ({}, {family:?}, {} VRAM weights, dot4={}, ctx={effective_ctx})",
+                                gpu_model.ctx.device_id(),
+                                gpu_model.ctx.device_name(),
+                                gpu_model.ctx.gfx_target(),
+                                format_bytes(gpu_model.vram_weight_bytes() as u64),
+                                yes_no(opts.use_dot4),
+                            );
+                            return Ok((
+                                Self::HipHybrid {
+                                    model: Box::new(gpu_model),
+                                    state: Box::new(gpu_state),
+                                },
+                                desc,
+                            ));
+                        }
+                        Err(err) => {
+                            eprintln!("note: HIP Hybrid auto-select fell back to CPU ({err})");
+                        }
+                    }
+                }
+                let desc = format!(
+                    "CPU {family:?} backend ({} threads, ctx={effective_ctx})",
+                    opts.threads
+                );
+                let state = HybridState::new(&hybrid, effective_ctx, 4)
+                    .map_err(|e| format!("HybridState alloc failed: {e}"))?;
+                Ok((
+                    Self::CpuHybrid {
+                        model: Box::new(hybrid),
+                        state: Box::new(state),
+                        threads: opts.threads,
                     },
                     desc,
                 ))
@@ -129,8 +302,24 @@ impl Runner {
 
     fn forward_token(&mut self, token_id: u32, pos: usize) -> radian_core::Result<&[f32]> {
         match self {
-            Self::Hip { model, state } => model.forward_token(state, token_id, pos),
-            Self::Cpu {
+            Self::HipDense {
+                model,
+                state,
+                use_graph,
+            } => {
+                if *use_graph {
+                    model.forward_token_graphed(state, token_id, pos)
+                } else {
+                    model.forward_token(state, token_id, pos)
+                }
+            }
+            Self::CpuDense {
+                model,
+                state,
+                threads,
+            } => model.forward_token(state, token_id, pos, *threads),
+            Self::HipHybrid { model, state } => model.forward_token(state, token_id, pos),
+            Self::CpuHybrid {
                 model,
                 state,
                 threads,
@@ -140,8 +329,10 @@ impl Runner {
 
     fn weight_bytes(&self) -> usize {
         match self {
-            Self::Hip { model, .. } => model.vram_weight_bytes(),
-            Self::Cpu { model, .. } => model.weight_bytes(),
+            Self::HipDense { model, .. } => model.vram_weight_bytes(),
+            Self::CpuDense { model, .. } => model.weight_bytes(),
+            Self::HipHybrid { model, .. } => model.vram_weight_bytes(),
+            Self::CpuHybrid { model, .. } => model.weight_bytes(),
         }
     }
 }
@@ -485,7 +676,7 @@ fn run_inspect(args: &[String]) -> ExitCode {
 fn run_infer(args: &[String]) -> ExitCode {
     let Some(path) = args.first() else {
         eprintln!(
-            "usage: radian run <model.gguf> --prompt \"text\" [--backend auto|hip|cpu] [--device 0] [--max-tokens 64] [--temp 0.0] [--ctx 2048]"
+            "usage: radian run <model.gguf> --prompt \"text\" [--backend auto|hip|cpu] [--device 0] [--max-tokens 64] [--temp 0.0] [--ctx 2048] [--graph|--no-graph] [--no-dot4]"
         );
         return ExitCode::from(2);
     };
@@ -496,6 +687,8 @@ fn run_infer(args: &[String]) -> ExitCode {
     let mut threads = default_threads();
     let mut backend = CliBackend::Auto;
     let mut device_id: usize = 0;
+    let mut use_graph = true;
+    let mut use_dot4 = true;
     let mut sampling = SamplingConfig::default();
 
     let mut i = 1;
@@ -571,6 +764,15 @@ fn run_infer(args: &[String]) -> ExitCode {
                     continue;
                 }
             }
+            "--graph" => {
+                use_graph = true;
+            }
+            "--no-graph" => {
+                use_graph = false;
+            }
+            "--no-dot4" => {
+                use_dot4 = false;
+            }
             _ => {}
         }
         i += 1;
@@ -591,24 +793,25 @@ fn run_infer(args: &[String]) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let dense = match DenseModel::load_gguf(path, &gguf) {
-        Ok(m) => m,
+    let opts = RunnerOptions {
+        backend,
+        device_id,
+        ctx_len,
+        threads,
+        use_graph,
+        use_dot4,
+    };
+    let loaded = match Runner::load(path, &gguf, opts) {
+        Ok(loaded) => loaded,
         Err(err) => {
-            eprintln!("radian run: model load error: {err}");
+            eprintln!("radian run: {err}");
             return ExitCode::FAILURE;
         }
     };
-    let arch_name = dense.arch_name.clone();
-    let effective_ctx = ctx_len.min(dense.config.max_context_len.max(1));
-
-    let (mut runner, backend_desc) =
-        match Runner::build(dense, backend, device_id, effective_ctx, threads) {
-            Ok(pair) => pair,
-            Err(err) => {
-                eprintln!("radian run: {err}");
-                return ExitCode::FAILURE;
-            }
-        };
+    let mut runner = loaded.runner;
+    let backend_desc = loaded.backend_desc;
+    let arch_name = loaded.arch_name;
+    let effective_ctx = loaded.effective_ctx;
     let load_secs = load_start.elapsed().as_secs_f64();
 
     let mut sampler = Sampler::new(sampling);
@@ -701,7 +904,7 @@ fn run_infer(args: &[String]) -> ExitCode {
 fn run_bench(args: &[String]) -> ExitCode {
     let Some(path) = args.first() else {
         eprintln!(
-            "usage: radian bench <model.gguf> [--backend auto|hip|cpu] [--device 0] [--pp 32] [--tg 16] [--ctx 2048]"
+            "usage: radian bench <model.gguf> [--backend auto|hip|cpu] [--device 0] [--pp 32] [--tg 16] [--ctx 2048] [--graph|--no-graph] [--no-dot4]"
         );
         return ExitCode::from(2);
     };
@@ -712,6 +915,8 @@ fn run_bench(args: &[String]) -> ExitCode {
     let mut threads = default_threads();
     let mut backend = CliBackend::Auto;
     let mut device_id: usize = 0;
+    let mut use_graph = true;
+    let mut use_dot4 = true;
 
     let mut i = 1;
     while i < args.len() {
@@ -758,6 +963,15 @@ fn run_bench(args: &[String]) -> ExitCode {
                     continue;
                 }
             }
+            "--graph" => {
+                use_graph = true;
+            }
+            "--no-graph" => {
+                use_graph = false;
+            }
+            "--no-dot4" => {
+                use_dot4 = false;
+            }
             _ => {}
         }
         i += 1;
@@ -770,27 +984,25 @@ fn run_bench(args: &[String]) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let dense = match DenseModel::load_gguf(path, &gguf) {
-        Ok(m) => m,
+    let opts = RunnerOptions {
+        backend,
+        device_id,
+        ctx_len: ctx_len.max(pp_tokens + tg_tokens + 1),
+        threads,
+        use_graph,
+        use_dot4,
+    };
+    let loaded = match Runner::load(path, &gguf, opts) {
+        Ok(loaded) => loaded,
         Err(err) => {
-            eprintln!("radian bench: model load error: {err}");
+            eprintln!("radian bench: {err}");
             return ExitCode::FAILURE;
         }
     };
-    let arch_name = dense.arch_name.clone();
-    let vocab_size = dense.config.vocab_size.max(2);
-    let effective_ctx = ctx_len
-        .max(pp_tokens + tg_tokens + 1)
-        .min(dense.config.max_context_len.max(1));
-
-    let (mut runner, backend_desc) =
-        match Runner::build(dense, backend, device_id, effective_ctx, threads) {
-            Ok(pair) => pair,
-            Err(err) => {
-                eprintln!("radian bench: {err}");
-                return ExitCode::FAILURE;
-            }
-        };
+    let mut runner = loaded.runner;
+    let backend_desc = loaded.backend_desc;
+    let arch_name = loaded.arch_name;
+    let vocab_size = loaded.vocab_size;
 
     let mut sampler = Sampler::new(SamplingConfig::default());
     let weight_gib = runner.weight_bytes() as f64 / (1024.0 * 1024.0 * 1024.0);
@@ -864,9 +1076,9 @@ USAGE:
 COMMANDS:
     probe [--json]                 Inspect host runtimes, toolchains, and AMD GPU tiers
     inspect <model.gguf> [OPTS]    Inspect GGUF architecture, Spine/Expert footprint, and tokenizer
-    run <model.gguf> [OPTS]        Run Dense GGUF inference (--backend auto|hip|cpu --device N)
-    bench <model.gguf> [OPTS]      Benchmark prefill/decode throughput (--backend auto|hip|cpu)
-    parity [--device N]            Verify HIP GPU kernels against CPU FP32 golden oracle
+    run <model.gguf> [OPTS]        Run Dense/MoE/Hybrid DeltaNet inference (--backend auto|hip|cpu)
+    bench <model.gguf> [OPTS]      Benchmark prefill/decode (--graph|--no-graph --no-dot4)
+    parity [--device N]            Verify HIP GPU kernels (incl. dot4, DeltaNet, MoE, Graph) vs CPU
     verify-shaders                 Compile & validate Vulkan Tier 1-3 GLSL shaders via glslc
     pack                           Convert GGUF to 4KB-aligned .strx expert pack (Phase 3)
     serve                          Start OpenAI-compatible HTTP server (Phase 4)

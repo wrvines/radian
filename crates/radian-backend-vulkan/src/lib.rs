@@ -20,6 +20,14 @@ pub const SHADERS: &[(&str, &str)] = &[
         "silu_mul",
         include_str!("../../../kernels/vulkan/silu_mul.comp"),
     ),
+    (
+        "deltanet_step",
+        include_str!("../../../kernels/vulkan/deltanet_step.comp"),
+    ),
+    (
+        "moe_axpy",
+        include_str!("../../../kernels/vulkan/moe_axpy.comp"),
+    ),
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]

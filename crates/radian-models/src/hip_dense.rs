@@ -1,5 +1,5 @@
 use radian_backend_cpu::ops::embedding_lookup;
-use radian_backend_hip::{HipBuffer, HipContext};
+use radian_backend_hip::{HipBuffer, HipContext, HipGraphHandle};
 use radian_core::{ModelConfig, RadianError, Result};
 use radian_formats::GgmlType;
 
@@ -10,6 +10,12 @@ struct GpuMatrix {
     cols: usize,
     ggml_type: GgmlType,
     buf: HipBuffer,
+}
+
+impl GpuMatrix {
+    fn supports_dot4(&self) -> bool {
+        matches!(self.ggml_type, GgmlType::Q4_0 | GgmlType::Q4K) && self.cols % 32 == 0
+    }
 }
 
 struct GpuLayerWeights {
@@ -35,6 +41,7 @@ pub struct HipDenseModel {
     pub config: ModelConfig,
     pub arch_name: String,
     pub neox_rope: bool,
+    pub use_dot4: bool,
     token_embd_host: QuantMatrix,
     token_embd_gpu: Option<GpuMatrix>,
     layers: Vec<GpuLayerWeights>,
@@ -43,7 +50,7 @@ pub struct HipDenseModel {
     vram_weight_bytes: usize,
 }
 
-/// GPU-resident KV cache and activation scratch buffers for zero-allocation decode.
+/// GPU-resident KV cache, activation scratch buffers, and optional captured HIP Graph.
 pub struct HipDenseState {
     pub max_seq_len: usize,
     k_caches: Vec<HipBuffer>,
@@ -57,7 +64,12 @@ pub struct HipDenseState {
     proj_out: HipBuffer,
     gate: HipBuffer,
     up: HipBuffer,
+    /// Pre-allocated Q8_1 scratch buffer sized for max(hidden_size, q_dim, intermediate_size).
+    x_q8: HipBuffer,
+    /// Device-resident `[pos, seq_len]` i32 parameter buffer for HIP Graph decode replay.
+    step_params: HipBuffer,
     logits_gpu: HipBuffer,
+    captured_graph: Option<HipGraphHandle>,
     embed_host_tmp: Vec<f32>,
     logits_host: Vec<f32>,
 }
@@ -67,6 +79,11 @@ impl HipDenseState {
         let kv_dim = cfg.num_kv_heads * cfg.head_dim;
         let q_dim = cfg.num_attention_heads * cfg.head_dim;
         let cache_elems = max_seq_len * kv_dim;
+        let max_q8_cols = cfg
+            .hidden_size
+            .max(q_dim)
+            .max(cfg.intermediate_size)
+            .max(32);
 
         let mut k_caches = Vec::with_capacity(cfg.num_layers);
         let mut v_caches = Vec::with_capacity(cfg.num_layers);
@@ -78,6 +95,9 @@ impl HipDenseState {
             k_caches.push(kc);
             v_caches.push(vc);
         }
+
+        let mut step_params = ctx.alloc_i32(2)?;
+        step_params.zero_fill()?;
 
         Ok(Self {
             max_seq_len,
@@ -92,7 +112,10 @@ impl HipDenseState {
             proj_out: ctx.alloc_f32(cfg.hidden_size)?,
             gate: ctx.alloc_f32(cfg.intermediate_size)?,
             up: ctx.alloc_f32(cfg.intermediate_size)?,
+            x_q8: ctx.alloc_q8_1(max_q8_cols)?,
+            step_params,
             logits_gpu: ctx.alloc_f32(cfg.vocab_size)?,
+            captured_graph: None,
             embed_host_tmp: vec![0.0_f32; cfg.hidden_size],
             logits_host: vec![0.0_f32; cfg.vocab_size],
         })
@@ -100,6 +123,14 @@ impl HipDenseState {
 
     pub fn logits(&self) -> &[f32] {
         &self.logits_host
+    }
+
+    pub fn has_captured_graph(&self) -> bool {
+        self.captured_graph.is_some()
+    }
+
+    pub fn invalidate_graph(&mut self) {
+        self.captured_graph = None;
     }
 }
 
@@ -178,6 +209,7 @@ impl HipDenseModel {
             config: model.config,
             arch_name: model.arch_name,
             neox_rope: model.neox_rope,
+            use_dot4: true,
             token_embd_host: model.token_embd,
             token_embd_gpu,
             layers,
@@ -191,12 +223,35 @@ impl HipDenseModel {
         self.vram_weight_bytes
     }
 
-    /// Execute one token completely on GPU and return host vocabulary logits.
+    /// Execute one token completely on GPU (eager stream launch) and return host vocabulary logits.
     pub fn forward_token<'a>(
         &self,
         state: &'a mut HipDenseState,
         token_id: u32,
         pos: usize,
+    ) -> Result<&'a [f32]> {
+        self.forward_token_impl(state, token_id, pos, false)
+    }
+
+    /// Execute one token on GPU using HIP Graph capture + replay when supported by ROCm.
+    ///
+    /// Eliminates per-kernel CPU launch overhead by recording the entire transformer forward pass
+    /// once with device-resident `[pos, seq_len]` parameters and replaying via `hipGraphLaunch`.
+    pub fn forward_token_graphed<'a>(
+        &self,
+        state: &'a mut HipDenseState,
+        token_id: u32,
+        pos: usize,
+    ) -> Result<&'a [f32]> {
+        self.forward_token_impl(state, token_id, pos, self.ctx.supports_graph_capture())
+    }
+
+    fn forward_token_impl<'a>(
+        &self,
+        state: &'a mut HipDenseState,
+        token_id: u32,
+        pos: usize,
+        use_graph: bool,
     ) -> Result<&'a [f32]> {
         if pos >= state.max_seq_len {
             return Err(RadianError::InvalidShape(format!(
@@ -205,10 +260,6 @@ impl HipDenseModel {
             )));
         }
 
-        let cfg = &self.config;
-        let kv_dim = cfg.num_kv_heads * cfg.head_dim;
-        let q_dim = cfg.num_attention_heads * cfg.head_dim;
-
         embedding_lookup(
             &mut state.embed_host_tmp,
             &self.token_embd_host.data,
@@ -216,7 +267,34 @@ impl HipDenseModel {
             self.token_embd_host.cols,
             token_id,
         )?;
-        state.x.upload_f32(&state.embed_host_tmp)?;
+        let step_vals = [pos as i32, (pos + 1) as i32];
+        self.ctx.upload_f32_async(&state.x, &state.embed_host_tmp)?;
+        self.ctx.upload_i32_async(&state.step_params, &step_vals)?;
+
+        if use_graph {
+            if state.captured_graph.is_none() {
+                let graph = self
+                    .ctx
+                    .capture_graph(|| self.enqueue_forward_kernels(state))?;
+                state.captured_graph = Some(graph);
+            }
+            if let Some(graph) = &state.captured_graph {
+                self.ctx.launch_graph(graph)?;
+            }
+        } else {
+            self.enqueue_forward_kernels(state)?;
+        }
+
+        self.ctx.sync()?;
+        state.logits_gpu.download_f32(&mut state.logits_host)?;
+        Ok(&state.logits_host)
+    }
+
+    /// Enqueue all device kernels for one token using dynamic `[pos, seq_len]` in `state.step_params`.
+    fn enqueue_forward_kernels(&self, state: &HipDenseState) -> Result<()> {
+        let cfg = &self.config;
+        let kv_dim = cfg.num_kv_heads * cfg.head_dim;
+        let q_dim = cfg.num_attention_heads * cfg.head_dim;
 
         for (layer_idx, layer) in self.layers.iter().enumerate() {
             self.ctx.rmsnorm(
@@ -227,9 +305,40 @@ impl HipDenseModel {
                 cfg.rms_norm_eps,
             )?;
 
-            gemv(&self.ctx, &state.q, &layer.wq, &state.xb)?;
-            gemv(&self.ctx, &state.k, &layer.wk, &state.xb)?;
-            gemv(&self.ctx, &state.v, &layer.wv, &state.xb)?;
+            // Quantize xb once for Q/K/V if any of them use dot4-eligible Q4_0 / Q4_K weights.
+            let qkv_dot4 = self.use_dot4
+                && (layer.wq.supports_dot4()
+                    || layer.wk.supports_dot4()
+                    || layer.wv.supports_dot4());
+            if qkv_dot4 {
+                self.ctx
+                    .quantize_q8_1(&state.x_q8, &state.xb, cfg.hidden_size)?;
+            }
+
+            gemv_maybe_dot4(
+                &self.ctx,
+                &state.q,
+                &layer.wq,
+                &state.xb,
+                &state.x_q8,
+                qkv_dot4,
+            )?;
+            gemv_maybe_dot4(
+                &self.ctx,
+                &state.k,
+                &layer.wk,
+                &state.xb,
+                &state.x_q8,
+                qkv_dot4,
+            )?;
+            gemv_maybe_dot4(
+                &self.ctx,
+                &state.v,
+                &layer.wv,
+                &state.xb,
+                &state.x_q8,
+                qkv_dot4,
+            )?;
 
             if let Some(bias) = &layer.bq {
                 self.ctx.add_inplace(&state.q, bias, q_dim)?;
@@ -260,44 +369,56 @@ impl HipDenseModel {
                 )?;
             }
 
-            self.ctx.rope_inplace(
+            self.ctx.rope_inplace_dyn(
                 &state.q,
                 cfg.num_attention_heads,
                 cfg.head_dim,
-                pos,
+                &state.step_params,
                 cfg.rope_theta,
                 self.neox_rope,
             )?;
-            self.ctx.rope_inplace(
+            self.ctx.rope_inplace_dyn(
                 &state.k,
                 cfg.num_kv_heads,
                 cfg.head_dim,
-                pos,
+                &state.step_params,
                 cfg.rope_theta,
                 self.neox_rope,
             )?;
 
-            self.ctx.kv_store(
+            self.ctx.kv_store_dyn(
                 &state.k_caches[layer_idx],
                 &state.v_caches[layer_idx],
                 &state.k,
                 &state.v,
-                pos,
+                &state.step_params,
                 kv_dim,
             )?;
 
-            self.ctx.gqa_decode(
+            self.ctx.gqa_decode_dyn(
                 &state.attn_out,
                 &state.q,
                 &state.k_caches[layer_idx],
                 &state.v_caches[layer_idx],
-                pos + 1,
+                &state.step_params,
                 cfg.num_attention_heads,
                 cfg.num_kv_heads,
                 cfg.head_dim,
             )?;
 
-            gemv(&self.ctx, &state.proj_out, &layer.wo, &state.attn_out)?;
+            let wo_dot4 = self.use_dot4 && layer.wo.supports_dot4();
+            if wo_dot4 {
+                self.ctx
+                    .quantize_q8_1(&state.x_q8, &state.attn_out, q_dim)?;
+            }
+            gemv_maybe_dot4(
+                &self.ctx,
+                &state.proj_out,
+                &layer.wo,
+                &state.attn_out,
+                &state.x_q8,
+                wo_dot4,
+            )?;
             self.ctx
                 .add_inplace(&state.x, &state.proj_out, cfg.hidden_size)?;
 
@@ -308,11 +429,45 @@ impl HipDenseModel {
                 cfg.hidden_size,
                 cfg.rms_norm_eps,
             )?;
-            gemv(&self.ctx, &state.gate, &layer.w_gate, &state.xb)?;
-            gemv(&self.ctx, &state.up, &layer.w_up, &state.xb)?;
+
+            let ffn_in_dot4 =
+                self.use_dot4 && (layer.w_gate.supports_dot4() || layer.w_up.supports_dot4());
+            if ffn_in_dot4 {
+                self.ctx
+                    .quantize_q8_1(&state.x_q8, &state.xb, cfg.hidden_size)?;
+            }
+            gemv_maybe_dot4(
+                &self.ctx,
+                &state.gate,
+                &layer.w_gate,
+                &state.xb,
+                &state.x_q8,
+                ffn_in_dot4,
+            )?;
+            gemv_maybe_dot4(
+                &self.ctx,
+                &state.up,
+                &layer.w_up,
+                &state.xb,
+                &state.x_q8,
+                ffn_in_dot4,
+            )?;
             self.ctx
                 .silu_mul_inplace(&state.gate, &state.up, cfg.intermediate_size)?;
-            gemv(&self.ctx, &state.proj_out, &layer.w_down, &state.gate)?;
+
+            let down_dot4 = self.use_dot4 && layer.w_down.supports_dot4();
+            if down_dot4 {
+                self.ctx
+                    .quantize_q8_1(&state.x_q8, &state.gate, cfg.intermediate_size)?;
+            }
+            gemv_maybe_dot4(
+                &self.ctx,
+                &state.proj_out,
+                &layer.w_down,
+                &state.gate,
+                &state.x_q8,
+                down_dot4,
+            )?;
             self.ctx
                 .add_inplace(&state.x, &state.proj_out, cfg.hidden_size)?;
         }
@@ -330,10 +485,21 @@ impl HipDenseModel {
             .as_ref()
             .or(self.token_embd_gpu.as_ref())
             .ok_or_else(|| RadianError::InvalidConfig("missing GPU output head".into()))?;
-        gemv(&self.ctx, &state.logits_gpu, head, &state.xb)?;
+        let head_dot4 = self.use_dot4 && head.supports_dot4();
+        if head_dot4 {
+            self.ctx
+                .quantize_q8_1(&state.x_q8, &state.xb, cfg.hidden_size)?;
+        }
+        gemv_maybe_dot4(
+            &self.ctx,
+            &state.logits_gpu,
+            head,
+            &state.xb,
+            &state.x_q8,
+            head_dot4,
+        )?;
 
-        state.logits_gpu.download_f32(&mut state.logits_host)?;
-        Ok(&state.logits_host)
+        Ok(())
     }
 }
 
@@ -354,6 +520,17 @@ fn upload_opt_f32(ctx: &HipContext, data: Option<&[f32]>) -> Result<Option<HipBu
     }
 }
 
-fn gemv(ctx: &HipContext, out: &HipBuffer, mat: &GpuMatrix, x: &HipBuffer) -> Result<()> {
-    ctx.gemv_quant(out, &mat.buf, mat.ggml_type, mat.rows, mat.cols, x)
+fn gemv_maybe_dot4(
+    ctx: &HipContext,
+    out: &HipBuffer,
+    mat: &GpuMatrix,
+    x_f32: &HipBuffer,
+    x_q8: &HipBuffer,
+    x_q8_ready: bool,
+) -> Result<()> {
+    if x_q8_ready && mat.supports_dot4() {
+        ctx.gemv_dot4_offset(out, &mat.buf, 0, mat.ggml_type, mat.rows, mat.cols, x_q8)
+    } else {
+        ctx.gemv_quant(out, &mat.buf, mat.ggml_type, mat.rows, mat.cols, x_f32)
+    }
 }
