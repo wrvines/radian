@@ -216,11 +216,7 @@ fn read_kfd_gpu_nodes() -> Vec<KfdGpuInfo> {
         if simd_count == 0 && gfx_version == 0 {
             continue;
         }
-        let compute_units = if simd_per_cu > 0 {
-            Some(simd_count / simd_per_cu)
-        } else {
-            None
-        };
+        let compute_units = simd_count.checked_div(simd_per_cu);
         nodes.push(KfdGpuInfo {
             gfx_name: decode_kfd_gfx_target_version(gfx_version),
             compute_units,
