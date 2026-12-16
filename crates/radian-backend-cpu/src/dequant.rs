@@ -533,9 +533,10 @@ mod tests {
             dequantize_row(&raw, ty, 256, &mut deq).unwrap();
             let ref_dot: f32 = deq.iter().zip(x.iter()).map(|(a, b)| a * b).sum();
             let fused_dot = dot_row_f32(&raw, ty, &x).unwrap();
+            let tol = 1e-4 * ref_dot.abs().max(1.0);
             assert!(
-                (ref_dot - fused_dot).abs() < 1e-3,
-                "mismatch for {ty}: ref={ref_dot} fused={fused_dot}"
+                (ref_dot - fused_dot).abs() <= tol,
+                "mismatch for {ty}: ref={ref_dot} fused={fused_dot} tol={tol}"
             );
         }
     }
