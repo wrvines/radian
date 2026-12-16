@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/radian-core",
     "crates/radian-hal",
+    "crates/radian-formats",
     "crates/radian-cli",
 ]
 
@@ -17,3 +18,4 @@ description = "AMD-specialized LLM inference engine for RDNA, Vega, and GCN GPUs
 [workspace.dependencies]
 radian-core = { path = "crates/radian-core" }
 radian-hal = { path = "crates/radian-hal" }
+radian-formats = { path = "crates/radian-formats" }

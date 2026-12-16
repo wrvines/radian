@@ -8,7 +8,15 @@ The engine is written in **Rust** for the host runtime (scheduler, memory tierin
 
 **Primary model focus:** **Hybrid Linear-Attention + Sparse MoE** architectures (interleaved Gated DeltaNet + periodic Full/Sparse Attention + fine-grained MoE + shared experts + MTP, e.g., Qwen3-Next, Qwen4-35B-A3B, Qwen3.8-Flash-Next, Inkling 2 Mini), alongside **Dense Transformers** (Llama 3, Qwen 2.5/3, Mistral), **Standard MoE** (Qwen3-MoE, Mixtral), and **DeepSeek-style MoE** (MLA + MTP).
 
-**Current Milestone:** Phase 0 complete (workspace scaffold, `radian-core`, `radian-hal` + Linux DRM/KFD prober, `radian-cli probe`, architecture blueprint, CI). Next up: Phase 1 (GGUF v3 reader, CPU reference/SIMD oracle, Dense Transformer MVP, initial Vulkan & HIP backends).
+**Current Milestone:** Phase 1 (Slice 1A in progress) — `radian-formats` (GGUF v3 header/config parser, BPE tokenizer, Wave32 repacker) and `radian inspect` CLI. Phase 0 is complete and verified on GitHub Actions CI + `llmserver`.
+
+### Reference Development & Test Host (`llmserver`)
+
+- **OS / CPU:** Ubuntu Linux `x86_64`, 16 logical CPUs, `io_uring` supported.
+- **GPU 0:** `gfx1030` (RDNA 2, PCI `0x73a5`, 80 CUs, 15.98 GiB VRAM, 128 MiB Infinity Cache, PCIe 4.0 x16, ReBAR/SAM enabled).
+- **GPU 1:** `gfx1031` (RDNA 2, PCI `0x73df`, 40 CUs, 11.98 GiB VRAM, 96 MiB Infinity Cache, PCIe 4.0 x16, ReBAR/SAM enabled).
+- **Toolchains:** Upstream ROCm (`/opt/rocm/bin/hipcc`, `libamdhip64.so`) + Vulkan (`glslc` / `shaderc` 2026.3, `libvulkan.so.1`).
+- **Build-Script Discovery Rule:** HIP kernel build scripts must automatically probe `$ROCM_PATH/bin/hipcc` and `/opt/rocm/bin/hipcc` in addition to `$PATH`, and compile native `.hsaco` objects for both `gfx1030` and `gfx1031` (plus RDNA 3/4 targets) so `gfx1031` runs natively with zero `HSA_OVERRIDE_GFX_VERSION` overrides.
 
 See [docs/architecture.md](docs/architecture.md) for the complete blueprint and phased roadmap.
 

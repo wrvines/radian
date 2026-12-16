@@ -72,6 +72,7 @@ pub struct DeviceCapabilities {
     pub vram_total_bytes: u64,
     pub vram_visible_bytes: u64,
     pub rebar_enabled: bool,
+    pub infinity_cache_bytes: Option<u64>,
     pub compute_units: Option<u32>,
     pub pcie_link: Option<String>,
     pub drm_card: Option<String>,

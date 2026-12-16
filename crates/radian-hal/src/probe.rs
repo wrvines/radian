@@ -1,11 +1,11 @@
 use std::env;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use radian_core::AmdArch;
 
 use crate::DeviceCapabilities;
 
-/// Summary of the host environment and all discovered AMD GPUs.
+/// Summary of the host environment, GPU kernel toolchains, and all discovered AMD GPUs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SystemProbe {
     pub os: String,
@@ -14,10 +14,19 @@ pub struct SystemProbe {
     pub hip_runtime_found: bool,
     pub vulkan_loader_found: bool,
     pub io_uring_supported: bool,
+    pub hipcc_path: Option<String>,
+    pub glslc_path: Option<String>,
     pub devices: Vec<DeviceCapabilities>,
 }
 
-/// Probe host capabilities and AMD GPUs (via Linux DRM/KFD sysfs where available).
+/// Known consumer/pro AMD PCI device metadata (friendly name + Infinity Cache MiB).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AmdPciMeta {
+    pub marketing_name: &'static str,
+    pub infinity_cache_mib: Option<u64>,
+}
+
+/// Probe host capabilities, toolchains, and AMD GPUs (via Linux DRM/KFD sysfs where available).
 pub fn probe_system() -> SystemProbe {
     let logical_cpus = std::thread::available_parallelism()
         .map(usize::from)
@@ -38,6 +47,8 @@ pub fn probe_system() -> SystemProbe {
         "/usr/local/lib/libvulkan.1.dylib",
     ]);
 
+    let hipcc_path = find_hipcc().map(|p| p.display().to_string());
+    let glslc_path = find_in_path("glslc").map(|p| p.display().to_string());
     let io_uring_supported = cfg!(target_os = "linux");
     let devices = probe_amd_devices();
 
@@ -48,7 +59,110 @@ pub fn probe_system() -> SystemProbe {
         hip_runtime_found,
         vulkan_loader_found,
         io_uring_supported,
+        hipcc_path,
+        glslc_path,
         devices,
+    }
+}
+
+/// Locate `hipcc` checking `$ROCM_PATH/bin/hipcc`, `/opt/rocm/bin/hipcc`, and `$PATH`.
+pub fn find_hipcc() -> Option<PathBuf> {
+    if let Ok(rocm_path) = env::var("ROCM_PATH") {
+        let candidate = Path::new(&rocm_path).join("bin/hipcc");
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    let default_rocm = Path::new("/opt/rocm/bin/hipcc");
+    if default_rocm.is_file() {
+        return Some(default_rocm.to_path_buf());
+    }
+    find_in_path("hipcc")
+}
+
+/// Locate an executable by name across `$PATH`.
+pub fn find_in_path(binary: &str) -> Option<PathBuf> {
+    let path_var = env::var_os("PATH")?;
+    for dir in env::split_paths(&path_var) {
+        let candidate = dir.join(binary);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+/// Look up common AMD PCI device IDs for friendly naming and Infinity Cache size.
+pub fn lookup_amd_pci_meta(pci_device_hex: &str) -> Option<AmdPciMeta> {
+    let normalized = pci_device_hex
+        .trim()
+        .trim_start_matches("0x")
+        .trim_start_matches("0X")
+        .to_ascii_lowercase();
+    match normalized.as_str() {
+        // RDNA 4 (Navi 48 / Navi 44)
+        "7550" => Some(AmdPciMeta {
+            marketing_name: "Radeon RX 9070 / 9070 XT (Navi 48)",
+            infinity_cache_mib: Some(64),
+        }),
+        "7590" => Some(AmdPciMeta {
+            marketing_name: "Radeon RX 9060 / 9060 XT (Navi 44)",
+            infinity_cache_mib: Some(32),
+        }),
+        // RDNA 3 (Navi 31 / 32 / 33)
+        "744c" => Some(AmdPciMeta {
+            marketing_name: "Radeon RX 7900 Series (Navi 31)",
+            infinity_cache_mib: Some(96),
+        }),
+        "747e" => Some(AmdPciMeta {
+            marketing_name: "Radeon RX 7800 / 7700 XT (Navi 32)",
+            infinity_cache_mib: Some(64),
+        }),
+        "7480" => Some(AmdPciMeta {
+            marketing_name: "Radeon RX 7600 Series (Navi 33)",
+            infinity_cache_mib: Some(32),
+        }),
+        // RDNA 2 (Navi 21 / 22 / 23)
+        "73a5" => Some(AmdPciMeta {
+            marketing_name: "Radeon RX 6950 XT / 6900 XT (Navi 21)",
+            infinity_cache_mib: Some(128),
+        }),
+        "73bf" => Some(AmdPciMeta {
+            marketing_name: "Radeon RX 6800 / 6800 XT / 6900 XT (Navi 21)",
+            infinity_cache_mib: Some(128),
+        }),
+        "73df" => Some(AmdPciMeta {
+            marketing_name: "Radeon RX 6700 XT / 6750 XT (Navi 22)",
+            infinity_cache_mib: Some(96),
+        }),
+        "73ff" => Some(AmdPciMeta {
+            marketing_name: "Radeon RX 6600 / 6650 XT (Navi 23)",
+            infinity_cache_mib: Some(32),
+        }),
+        // RDNA 1 (Navi 10 / 14)
+        "731f" => Some(AmdPciMeta {
+            marketing_name: "Radeon RX 5700 / 5700 XT (Navi 10)",
+            infinity_cache_mib: None,
+        }),
+        "7340" => Some(AmdPciMeta {
+            marketing_name: "Radeon RX 5500 XT (Navi 14)",
+            infinity_cache_mib: None,
+        }),
+        // Vega / GCN 5
+        "66af" => Some(AmdPciMeta {
+            marketing_name: "Radeon VII (Vega 20)",
+            infinity_cache_mib: None,
+        }),
+        "687f" => Some(AmdPciMeta {
+            marketing_name: "Radeon RX Vega 56 / 64 (Vega 10)",
+            infinity_cache_mib: None,
+        }),
+        // Polaris / GCN 4
+        "67df" => Some(AmdPciMeta {
+            marketing_name: "Radeon RX 470 / 480 / 570 / 580 / 590 (Polaris 10/20)",
+            infinity_cache_mib: None,
+        }),
+        _ => None,
     }
 }
 
@@ -138,10 +252,20 @@ fn probe_amd_devices() -> Vec<DeviceCapabilities> {
             .map(AmdArch::from_gfx_name)
             .unwrap_or(AmdArch::Unknown);
 
+        let pci_id = read_trimmed(&dev_path.join("device"));
+        let pci_meta = pci_id.as_deref().and_then(lookup_amd_pci_meta);
+        let infinity_cache_bytes = pci_meta
+            .and_then(|meta| meta.infinity_cache_mib)
+            .map(|mib| mib * 1024 * 1024);
+
         let product_name = read_trimmed(&dev_path.join("product_name"))
             .or_else(|| {
-                read_trimmed(&dev_path.join("device")).map(|id| format!("AMD GPU (PCI {id})"))
+                pci_meta.map(|meta| match &pci_id {
+                    Some(id) => format!("{} [PCI {id}]", meta.marketing_name),
+                    None => meta.marketing_name.to_string(),
+                })
             })
+            .or_else(|| pci_id.map(|id| format!("AMD GPU (PCI {id})")))
             .unwrap_or_else(|| "AMD GPU".to_string());
 
         let index = devices.len();
@@ -156,6 +280,7 @@ fn probe_amd_devices() -> Vec<DeviceCapabilities> {
             vram_total_bytes: vram_total,
             vram_visible_bytes: vram_visible,
             rebar_enabled,
+            infinity_cache_bytes,
             compute_units: kfd_info.and_then(|info| info.compute_units),
             pcie_link,
             drm_card: Some(card_name),
@@ -277,6 +402,16 @@ pub fn probe_to_json(probe: &SystemProbe) -> String {
         "  \"io_uring_supported\": {},",
         probe.io_uring_supported
     );
+    let _ = writeln!(
+        out,
+        "  \"hipcc_path\": {},",
+        json_opt_str(probe.hipcc_path.as_deref())
+    );
+    let _ = writeln!(
+        out,
+        "  \"glslc_path\": {},",
+        json_opt_str(probe.glslc_path.as_deref())
+    );
     out.push_str("  \"devices\": [");
     for (idx, dev) in probe.devices.iter().enumerate() {
         if idx > 0 {
@@ -301,6 +436,11 @@ pub fn probe_to_json(probe: &SystemProbe) -> String {
             dev.vram_visible_bytes
         );
         let _ = writeln!(out, "      \"rebar_enabled\": {},", dev.rebar_enabled);
+        let _ = writeln!(
+            out,
+            "      \"infinity_cache_bytes\": {},",
+            json_opt_u64(dev.infinity_cache_bytes)
+        );
         let _ = writeln!(out, "      \"wmma_fp8\": {},", dev.matrix_caps.wmma_fp8);
         let _ = writeln!(
             out,
@@ -315,6 +455,20 @@ pub fn probe_to_json(probe: &SystemProbe) -> String {
     }
     out.push_str("]\n}\n");
     out
+}
+
+fn json_opt_str(value: Option<&str>) -> String {
+    match value {
+        Some(s) => format!("\"{}\"", escape_json(s)),
+        None => "null".to_string(),
+    }
+}
+
+fn json_opt_u64(value: Option<u64>) -> String {
+    match value {
+        Some(v) => v.to_string(),
+        None => "null".to_string(),
+    }
 }
 
 fn escape_json(input: &str) -> String {
@@ -379,11 +533,21 @@ mod tests {
     }
 
     #[test]
+    fn resolves_known_amd_pci_ids() {
+        let navi21 = lookup_amd_pci_meta("0x73a5").unwrap();
+        assert_eq!(navi21.infinity_cache_mib, Some(128));
+        let navi22 = lookup_amd_pci_meta("0x73df").unwrap();
+        assert_eq!(navi22.infinity_cache_mib, Some(96));
+        assert!(lookup_amd_pci_meta("0x0000").is_none());
+    }
+
+    #[test]
     fn serializes_probe_json_cleanly() {
         let probe = probe_system();
         let json = probe_to_json(&probe);
         assert!(json.starts_with('{'));
         assert!(json.contains("\"logical_cpus\""));
+        assert!(json.contains("\"hipcc_path\""));
         assert!(json.contains("\"devices\""));
     }
 }

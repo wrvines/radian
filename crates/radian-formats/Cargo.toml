@@ -1,0 +1,11 @@
+[package]
+name = "radian-formats"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "GGUF v2/v3 reader, BPE tokenizer, RDNA weight repacker, and .strx format support"
+
+[dependencies]
+radian-core = { workspace = true }
