@@ -1,18 +1,33 @@
 # HIP/ROCm Kernels (Tier 1: RDNA 2 / RDNA 3 / RDNA 4)
 
-HIP C++ kernels live here starting in Phase 1.
+All Tier 1 Wave32 HIP C++ compute kernels live in [`radian_kernels.hip`](radian_kernels.hip) and are embedded into `radian-backend-hip` via `include_str!`.
 
-## Compilation Strategy
+## Compilation & Dispatch Strategy
 
-- Kernels are compiled offline or via `build.rs` with `hipcc --genco` into per-target `.hsaco` code objects (`gfx1030`, `gfx1031`, `gfx1032`, `gfx1100`, `gfx1101`, `gfx1102`, `gfx1200`, `gfx1201`).
-- `radian-backend-hip` dynamically loads `libamdhip64.so` at runtime (`dlopen`) and dispatches the matching `.hsaco` via `hipModuleLoadData`.
-- If a host has no ROCm runtime or a GPU lacks a matching `.hsaco`, `radian-hal` routes execution cleanly to Vulkan or CPU without crashing.
+- At runtime, `radian-backend-hip` resolves the exact target GPU ISA (`gfx1030`, `gfx1031`, `gfx1100`, `gfx1200`, `gfx1201`, etc., or `RADIAN_HIP_ARCH` override) and compiles `radian_kernels.hip` once via `hipcc --genco --offload-arch=<gfx> -O3 -ffast-math` into `$XDG_CACHE_HOME/radian/hsaco/` (keyed by FNV-1a content+ISA hash).
+- `libamdhip64.so` is loaded dynamically via `dlopen` (`crates/radian-backend-hip/src/ffi.rs`) and `.hsaco` code objects are loaded via `hipModuleLoad`.
+- If a host has no ROCm runtime or a GPU lacks a supported `.hsaco`, Radian falls back cleanly to Vulkan/CPU with zero startup crashes.
 
-## Planned Modules
+## Implemented Kernels (29 Kernels in `radian_kernels.hip`)
 
-- `common/` — Wave32 intrinsics, SGPR scalar scale loaders, WMMA (`gfx11`/`gfx12`), `dot4` (`gfx103`).
-- `gemv_quant.hip` — Decode `Q4_0`/`Q4_K`/`Q6_K`/`Q8_0`/`MXFP4`/`FP8` GEMV with fused bias/SiLU/gate.
-- `gemm_wmma.hip` — Prefill WMMA and Infinity Cache–swizzled GEMM.
-- `flash_attn.hip` — PagedAttention / FlashAttention + DeepSeek MLA + QSA sparse attention.
-- `deltanet.hip` — Fused single-step decode (LDS-resident state) & chunkwise WY prefill Gated DeltaNet.
-- `moe_fused.hip` — Top-k router, shared + routed expert dispatch, scatter-add.
+- **Norms, Elementwise & Positional Embeddings:**
+  - `radian_rmsnorm_f32`, `radian_head_rmsnorm_f32` (Qwen3 QK-Norm), `radian_gated_rmsnorm_f32` (DeltaNet gated RMSNorm), `radian_l2_norm_heads_f32`
+  - `radian_add_f32`, `radian_axpy_f32` (MoE weighted accumulation), `radian_silu_mul_f32`
+  - `radian_rope_f32`, `radian_rope_dyn_f32` (Llama interleaved + Qwen/NeoX split-half)
+- **Quantized & Floating-Point Wave32 Decode GEMV (4 rows/block, 128 threads):**
+  - `radian_gemv_f32`, `radian_gemv_f16`, `radian_gemv_bf16`
+  - `radian_gemv_q4_0`, `radian_gemv_q5_0`, `radian_gemv_q8_0`, `radian_gemv_q4_k`, `radian_gemv_q5_k`, `radian_gemv_q6_k`
+  - **RDNA 2/3/4 `dot4` `Q8_1` Fast Path:** `radian_quantize_q8_1_f32`, `radian_gemv_q4_0_dot4`, `radian_gemv_q4_k_dot4` using `rad_dp4a` (`__builtin_amdgcn_sdot4` on `gfx103x`/`gfx906`, `__builtin_amdgcn_sudot4` on `gfx110x`/`gfx120x`, portable scalar fallback otherwise)
+- **Attention & KV Cache (Eager + HIP-Graph Dynamic-Position Variants):**
+  - `radian_kv_store_f32`, `radian_kv_store_dyn_f32`
+  - `radian_gqa_decode_f32`, `radian_gqa_decode_dyn_f32` (online-softmax Flash-style GQA decode in LDS)
+- **Hybrid Gated DeltaNet & Sparse MoE:**
+  - `radian_causal_conv1d_step_f32` (depthwise causal conv1d + rolling shift state + optional SiLU)
+  - `radian_deltanet_step_f32` (single-head), `radian_deltanet_multihead_step_f32` (LDS-cached `q`/`k` multi-head recurrent update)
+  - `radian_moe_topk_f32` (single-block softmax/sigmoid top-k router up to 1024 experts)
+
+## Planned Next Kernels (Phase 2B / Phase 3 / Phase 4)
+
+- **Phase 2B:** `radian_deltanet_prep_gates_f32` & `radian_split_qkv_f32` (zero-sync GPU DeltaNet), GPU chunkwise WY prefill (`C = 64`), tiled/WMMA prefill GEMM, DeepSeek MLA attention.
+- **Phase 3:** PagedAttention block-table GQA kernel (`radian_paged_gqa_decode_f32`), fused multi-expert grouped GEMM for expert-centric prefill.
+- **Phase 4:** RDNA 4 native FP8 (E4M3/E5M2) WMMA & `MXFP4` decode/prefill kernels.
