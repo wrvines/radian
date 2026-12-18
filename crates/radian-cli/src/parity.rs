@@ -423,7 +423,13 @@ pub fn run_hip_parity(device_id: usize) -> Result<(String, String, Vec<ParityChe
         let d_dec = ctx.alloc_f32(heads)?;
         let d_beta = ctx.alloc_f32(heads)?;
         ctx.deltanet_prep_gates(
-            &d_dec, &d_beta, &d_alpha, &d_beta_raw, &d_a_log, &d_dt_bias, heads,
+            &d_dec,
+            &d_beta,
+            &d_alpha,
+            &d_beta_raw,
+            &d_a_log,
+            &d_dt_bias,
+            heads,
         )?;
         ctx.sync()?;
         let mut gpu_dec = vec![0.0_f32; heads];
