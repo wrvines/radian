@@ -7,7 +7,7 @@
 | Dimension | Locked-In Choice |
 | :--- | :--- |
 | **Compute Backends** | **Dual-backend HAL**: HIP/ROCm fast-path (RDNA 2/3/4) + Vulkan Compute universal path (RDNA 1, Vega/GCN 5, Polaris/GCN 4, and Windows portability) + AVX2/AVX-512/NEON CPU hybrid fallback |
-| **Language & Kernels** | **Rust** workspace for host engine + **HIP C++** (`hipcc`, dynamically loaded `libamdhip64.so`) + **GLSL → SPIR-V** (`glslc`/`shaderc`) via thin FFI |
+| **Language & Kernels** | **Rust** workspace for host engine + **HIP C++** (`hipcc`, dynamically loaded `libamdhip64.so`) + **GLSL → SPIR-V** (`glslc`/`shaderc`, dynamically loaded `libvulkan.so.1`) via thin FFI |
 | **Execution Model** | Explicit layer/op runtime (`ModelArch` + `Backend` traits) + **HIP Graph** / **Vulkan Command Buffer** capture for zero-overhead decode |
 | **Weight Formats** | **Native GGUF v3** (`Q4_0`, `Q4_K`, `Q6_K`, `Q8_0`, `F16`, `BF16`, `MXFP4`, `FP8`) with on-load RDNA weight repacking + optional Strata-style **`.strx`** 4KB-aligned expert pack for NVMe streaming |
 | **Model Priority** | **Primary:** Hybrid Linear-Attention MoE (Gated DeltaNet + periodic Full/Sparse Attention + fine-grained MoE + shared experts + MTP). **Full Support:** Standard Dense (Llama 3, Qwen 2.5/3, Mistral), Standard MoE (Qwen3-MoE, Mixtral), DeepSeek (MLA + MTP) |
@@ -62,7 +62,7 @@ Every device is classified at startup by `radian-hal` into an explicit **Capabil
 | **Tier 2B** | **Vega / GCN 5** (`gfx900`, `gfx906`, `gfx90c`) | Vulkan (RADV) | Wave64 | Packed FP16 (`gfx900+`), `dot4` (`gfx906` Radeon VII) | SPIR-V subgroup64 kernels tuned for HBM2 bandwidth (484–1024 GB/s) where decode GEMV shines despite older ALU |
 | **Tier 3** | **Polaris / GCN 4** (`gfx803` RX 400/500) | Vulkan (RADV) | Wave64 | FP32 VALU (no native fast FP16/dot4) | Strict **FP32-accumulate** SPIR-V shaders unpacking Q4/Q8 from 32-bit storage buffers; zero reliance on FP16 arithmetic extensions |
 
-**Dynamic HIP Loading (`dlopen`):** The Rust HIP backend loads `libamdhip64.so` dynamically at runtime and dispatches precompiled per-target `.hsaco` code objects (`gfx1030`, `gfx1100`, `gfx1200`, `gfx1201`, etc.) via `hipModuleLoadData`. One binary runs cleanly on machines without ROCm installed (falling back automatically to Vulkan/CPU), with zero `hipErrorInvalidDeviceFunction` crashes on unsupported consumer SKUs.
+**Dynamic HIP & Vulkan Loading (`dlopen`):** Both GPU backends load their native runtimes dynamically at runtime with zero external crates.io dependencies: `radian-backend-hip` loads `libamdhip64.so` and dispatches per-target `.hsaco` code objects (`gfx1030`, `gfx1100`, `gfx1200`, `gfx1201`, etc.) via `hipModuleLoad`/`hipModuleLoadData`, and `radian-backend-vulkan` loads `libvulkan.so.1` for Vulkan 1.1 compute dispatch. One binary runs cleanly on machines without ROCm or Vulkan installed (falling back automatically to Vulkan/CPU), with zero `hipErrorInvalidDeviceFunction` crashes on unsupported consumer SKUs.
 
 ---
 
@@ -103,21 +103,21 @@ radian/
 ├── crates/
 │   ├── radian-core/                # [Implemented] Tensor metadata, DType, Quant specs, AmdArch/Tier, ModelConfig
 │   ├── radian-hal/                 # [Implemented] Device, Buffer, Stream, DeviceGroup, PlacementPlan, DRM/KFD probe
-│   ├── radian-cli/                 # [Implemented] `probe`, `inspect`, `run`, `bench`, `parity`, `verify-shaders` (`pack`/`serve` stubs)
-│   ├── radian-formats/             # [Implemented] Zero-copy GGUF v2/v3 reader, BPE Tokenizer, Wave32 repacker (.strx in Phase 3)
-│   ├── radian-backend-cpu/         # [Implemented] Golden FP32 + quantized matvec, GQA, DeltaNet WY prefill, MoE router, Q8_1 quant
-│   ├── radian-backend-vulkan/      # [Implemented: compiler/val] Tier 1-3 GLSL -> SPIR-V verifier (ash runtime in Phase 2B)
-│   ├── radian-backend-hip/         # [Implemented] Dynamic libamdhip64 FFI, per-gfx .hsaco loader, HIP Graphs, dot4, 29 kernels
-│   ├── radian-state/               # [Implemented] Paged CoW KV blocks + Checkpointed DeltaNet/Conv1D slabs + rollback ring
-│   ├── radian-models/              # [Implemented] Dense (CPU+HIP/Graph), Standard MoE & Hybrid DeltaNet+MoE (CPU+HIP); MLA in Phase 2B
+│   ├── radian-cli/                 # [Implemented] `probe`, `inspect`, `run`, `bench`, `parity --backend hip|vulkan`, `verify-shaders` (`pack`/`serve` stubs)
+│   ├── radian-formats/             # [Implemented] Zero-copy GGUF v2/v3 reader (incl. MLA), BPE Tokenizer, Wave32 repacker (.strx in Phase 3)
+│   ├── radian-backend-cpu/         # [Implemented] Golden FP32 + quantized matvec/matmul, GQA, DeltaNet WY prefill, MLA, MoE router, Q8_1 quant
+│   ├── radian-backend-vulkan/      # [Implemented] Dynamic libvulkan.so.1 FFI, VulkanContext/CommandGraph replay, 12-shader GLSL -> SPIR-V verifier
+│   ├── radian-backend-hip/         # [Implemented] Dynamic libamdhip64 FFI, per-gfx .hsaco loader, HIP Graphs, dot4, GEMM, WY, MLA, 46 kernels
+│   ├── radian-state/               # [Implemented] Paged CoW KV blocks (incl. MLA latents) + Checkpointed DeltaNet/Conv1D slabs + rollback ring
+│   ├── radian-models/              # [Implemented] Dense (CPU+HIP/Graph+Vulkan/Graph), MoE, Hybrid DeltaNet+MoE & DeepSeek MLA (CPU+HIP/Graph)
 │   ├── radian-io/                  # [Phase 3] Linux io_uring + O_DIRECT async reader, pinned slab allocator
 │   ├── radian-cache/               # [Phase 3] Strata 3-tier MoE Expert Cache (W-TinyLFU, prefetcher, expert-centric prefill)
 │   ├── radian-runtime/             # [Phase 3-4] Continuous batching scheduler, sampling, MTP + draft speculation
 │   ├── radian-server/              # [Phase 4] Axum OpenAI HTTP server (/v1/chat/completions, /health, /slots)
 │   └── radian-capi/                # [Phase 4] Stable C-ABI (cbindgen)
 └── kernels/
-    ├── hip/                        # [Implemented] 29 Wave32 HIP C++ kernels (radian_kernels.hip -> per-gfx .hsaco)
-    └── vulkan/                     # [Implemented] 5 Tier 1-3 GLSL compute shaders (.comp -> SPIR-V via glslc)
+    ├── hip/                        # [Implemented] 46 Wave32 HIP C++ kernels (radian_kernels.hip -> per-gfx .hsaco)
+    └── vulkan/                     # [Implemented] 12 Tier 1-3 strict-FP32 GLSL compute shaders (.comp -> SPIR-V via glslc)
 ```
 
 ---
@@ -141,11 +141,12 @@ radian/
 - Vulkan Tier 1–3 strict-FP32 `deltanet_step.comp` and `moe_axpy.comp` shaders.
 - `HybridModel` & `HipHybridModel` runners supporting Standard MoE (`Qwen3-MoE`, `Mixtral`) and Hybrid DeltaNet-MoE (`Qwen3-Next` / `Qwen3.5` / `Qwen4-35B-A3B` / `Inkling 2 Mini`), wired into `radian run`/`bench`/`parity`.
 
-### Phase 2B: Hardware Bring-Up, Zero-Sync GPU DeltaNet, DeepSeek MLA & Vulkan Execution *(Next)*
-- Verify Phase 2A HIP parity (`radian parity`), Vulkan validation (`radian verify-shaders`), and `dot4`/HIP Graph speedups on `llmserver` (`gfx1030` & `gfx1031`).
-- Eliminate host staging sync inside `HipHybridModel` DeltaNet gate prep + add HIP Graph capture for hybrid layers, GPU chunkwise WY prefill, and tiled/WMMA prefill GEMM.
-- DeepSeek MLA (`MlaAttention`) compressed latent KV runner (CPU + HIP).
-- `ash` Vulkan Compute execution runtime in `radian-backend-vulkan` for Tier 2/3 GPUs (`gfx101x`, `gfx90x`, `gfx803`).
+### Phase 2B: Zero-Sync GPU DeltaNet, WY Prefill GEMM, DeepSeek MLA & Vulkan Execution *(Implemented on `phase-2b` / Draft PR #2 — pending `llmserver` sign-off)*
+- Eliminate host staging sync inside `HipHybridModel` DeltaNet gate prep/split + GPU shared-expert sigmoid gate + full/segmented HIP Graph capture for hybrid layers.
+- GPU chunkwise WY prefill (`C <= 64`) and tiled/weight-reuse prefill GEMM (`F32`/`F16`/`Q4_0`/`Q8_0`/`Q4_K`) wired into `prefill_tokens`. *(RDNA 3/4 WMMA intrinsics deferred to a `gfx11`/`gfx12`-verified follow-up.)*
+- DeepSeek MLA (`MlaAttention`) compressed latent KV cache + matrix-absorbed runner (CPU + HIP) with checkpoint/rollback parity.
+- Dynamic `libvulkan.so.1` (`dlopen`, zero crates.io dependencies) Vulkan Compute execution runtime in `radian-backend-vulkan` (`VulkanContext`, `VulkanCommandGraph` replay, specialization constants), 12 strict-FP32 Tier 1–3 shaders, and `VulkanDenseModel` for Tier 2/3 GPUs (`gfx101x`, `gfx90x`, `gfx803`).
+- **Pending:** Verify HIP parity (`radian parity --backend hip`), RADV hardware Vulkan parity (`radian parity --backend vulkan`), and `dot4`/HIP Graph/Vulkan benchmarks on `llmserver` (`gfx1030` & `gfx1031`).
 
 ### Phase 3: Strata 3-Tier Expert Caching, NVMe `io_uring`, MTP & Multi-GPU
 - `.strx` 4KB-aligned expert packer (`radian pack`).

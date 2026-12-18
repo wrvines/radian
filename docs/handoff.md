@@ -7,8 +7,8 @@ This document is the single-page handoff brief for continuing Radian development
 ## 1. Repository & Branch State
 
 - **Repository:** `https://github.com/wrvines/radian` (public)
-- **Default branch (`main`):** Phase 2A complete (`db18fdd`), **9 workspace crates**, zero external crates.io dependencies, **27/27 tests passing** on GitHub Actions Linux CI.
-- **Phase 2B branch (`phase-2b`):** Implements Phase 2B on top of `main` (`db18fdd`) — still **9 workspace crates**, **zero external crates.io dependencies**, **34/34 tests passing** locally (including Mesa Lavapipe CPU software Vulkan), awaiting physical AMD GPU verification on `llmserver`.
+- **Default branch (`main`):** Phase 2A complete (`db18fdd`), **9 workspace crates**, zero external crates.io dependencies, **27/27 tests passing** on GitHub Actions Linux CI. *(Note: Phase 2B code and docs live on `phase-2b`, not `main`.)*
+- **Open Draft Pull Request #2 (`phase-2b`, impl commit `d3e11e6`):** [PR #2](https://github.com/wrvines/radian/pull/2) — *Phase 2B: zero-sync DeltaNet, WY prefill GEMM, DeepSeek MLA, and Vulkan runtime* (GitHub Actions CI `Format, Clippy, Test & Probe` green on `d3e11e6`, 25s). Still **9 workspace crates**, **zero external crates.io dependencies**, **34/34 tests passing** locally (including Mesa Lavapipe CPU software Vulkan); awaiting physical AMD GPU verification on `llmserver`.
 - **Open Draft Pull Request #1 (`perf/skip-intermediate-prefill-logits` @ `c2e39b9`):** *Skip unused vocabulary projections during prompt prefill* (+233 / -72, CI green, 29/29 tests passing on `main`).
   - Left untouched by `phase-2b`. Note a small merge overlap with `Runner::prefill_tokens` in `crates/radian-cli/src/main.rs` when reconciling PR #1 after `llmserver` sign-off.
   - **Before merging PR #1:**
@@ -55,6 +55,7 @@ Verified live via `radian probe`:
 | `radian verify-shaders` (`12/12` `spirv-val=ok`) | **PASS** | `devbox` (`glslc` 2023.8, `spirv-tools` 2025.1~rc1) |
 | `radian parity --backend vulkan --device 0` (`11/11`, `cosine_sim=1.0000000`) | **PASS** | `devbox` Mesa Lavapipe (`llvmpipe` LLVM 20.1.2 — **CPU software Vulkan, not RADV**) |
 | `clang++ -std=c++17 -fsyntax-only -Wall -Wextra` on `radian_kernels.hip` | **PASS** | `devbox` against stub HIP headers (**syntax only — NOT `hipcc`**) |
+| GitHub Actions CI (`Format, Clippy, Test & Probe`) on Draft PR #2 (`d3e11e6`) | **PASS** | GitHub Actions Linux CI (25s) |
 | `radian probe` (GPU 0 `gfx1030` + GPU 1 `gfx1031`, ReBAR, Infinity Cache, toolchains) | **PASS** | Physical `llmserver` (Phase 2A) |
 | `radian parity --backend hip --device 0` & `--device 1` (46 kernels incl. `dot4`, GEMM, WY, MLA, Graph) | **PENDING** | Run on `llmserver` |
 | `radian parity --backend vulkan --device 0` (RADV hardware) | **PENDING** | Run on `llmserver` |
