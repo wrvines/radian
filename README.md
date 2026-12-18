@@ -63,6 +63,7 @@ cargo run --release -p radian-cli -- verify-shaders
 
 ## Documentation
 
+- [docs/handoff.md](docs/handoff.md) — Current Phase 2A → 2B handoff brief, open PR #1 status, verification matrix, and `llmserver` bring-up commands.
 - [docs/architecture.md](docs/architecture.md) — Full system architecture, kernel specialization details, and phased implementation roadmap.
 - [agent.md](agent.md) — Engineering conventions, locked-in invariants, current inventory, and next-stage handoff guide.
 - [kernels/hip/README.md](kernels/hip/README.md) — Tier 1 Wave32 HIP kernel suite and ISA compilation details.

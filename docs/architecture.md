@@ -98,7 +98,8 @@ radian/
 ├── AGENTS.md
 ├── agent.md
 ├── docs/
-│   └── architecture.md
+│   ├── architecture.md
+│   └── handoff.md
 ├── crates/
 │   ├── radian-core/                # [Implemented] Tensor metadata, DType, Quant specs, AmdArch/Tier, ModelConfig
 │   ├── radian-hal/                 # [Implemented] Device, Buffer, Stream, DeviceGroup, PlacementPlan, DRM/KFD probe

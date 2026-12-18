@@ -10,7 +10,8 @@ The engine is written in **Rust** for the host runtime (scheduler, memory tierin
 
 **Current Milestone:** **Phase 2A complete** (Phases 0, 1A–1C, and 2A landed on `main`).
 - **Completed:** `radian-core`, `radian-hal`, `radian-formats` (GGUF v2/v3 zero-copy reader, BPE tokenizer, Wave32 repacker), `radian-backend-cpu` (FP32/quantized golden oracle + causal `conv1d`, L2-norm, gated RMSNorm, chunkwise WY DeltaNet prefill, MoE top-k router), `radian-state` (Unified Checkpointed Hybrid State Manager with PagedAttention CoW KV blocks + Gated DeltaNet/Conv1D slabs + bit-exact rollback ring), `radian-backend-hip` (dynamic `libamdhip64.so` + per-`gfx` `.hsaco` compiler/cache + 29 Wave32 HIP kernels including RDNA 2/3/4 `dot4` `Q8_1` GEMV, multi-head Gated DeltaNet, MoE router, and HIP Graph capture/replay), `radian-backend-vulkan` (5 Tier 1–3 strict-FP32 GLSL shaders + `glslc`/`spirv-val` verifier), `radian-models` (`DenseModel`, `HipDenseModel` with `dot4` + HIP Graph capture, `HybridModel`, `HipHybridModel`), and `radian-cli` (`probe`, `inspect`, `run`, `bench`, `parity`, `verify-shaders`).
-- **Next Stage:** **Phase 2B → Phase 3** (see [Handoff to Next Stage](#handoff-to-next-stage-phase-2b--phase-3) below).
+- **Next Stage:** **Phase 2B → Phase 3** (see [docs/handoff.md](docs/handoff.md) and [Handoff to Next Stage](#handoff-to-next-stage-phase-2b--phase-3) below).
+- **Open Draft PR:** **PR #1** (`perf/skip-intermediate-prefill-logits`, CI green, 29/29 tests) skips unused final norm & vocab projections on intermediate prefill tokens (+29.1% CPU prefill); ready for `gfx1030`/`gfx1031` hardware verification before merging.
 
 ### Reference Development & Test Host (`llmserver`)
 
@@ -80,6 +81,7 @@ Kernel & doc directories:
 - `kernels/hip/radian_kernels.hip` — 29 hand-tuned Wave32 HIP C++ kernels compiled per `gfx` ISA into `.hsaco`.
 - `kernels/vulkan/*.comp` — 5 strict-FP32 Tier 1–3 GLSL 450 compute shaders (`gemv_f32`, `gemv_q4_0`, `silu_mul`, `deltanet_step`, `moe_axpy`).
 - `docs/architecture.md` — Complete design specification and phased roadmap.
+- `docs/handoff.md` — Single-page Phase 2A → 2B handoff guide, verification matrix, and PR #1 bring-up checklist.
 
 ---
 
