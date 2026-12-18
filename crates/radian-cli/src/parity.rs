@@ -122,7 +122,10 @@ pub fn run_hip_parity(device_id: usize) -> Result<(String, String, Vec<ParityChe
                 let mut dot4_out = vec![0.0_f32; rows];
                 d_out.download_f32(&mut dot4_out)?;
                 // Q8_1 activation quantization introduces ~0.5% relative error (cosine > 0.999).
-                results.push(compare(dot4_label, &cpu_out, &dot4_out, 2.5e-1, 0.999));
+                // Use a scale-aware bound so high-magnitude Q4_K outputs are checked relatively.
+                results.push(compare_with_rel(
+                    dot4_label, &cpu_out, &dot4_out, 5e-2, 1e-2, 0.999,
+                ));
             }
         }
     }
@@ -396,8 +399,10 @@ pub fn run_hip_parity(device_id: usize) -> Result<(String, String, Vec<ParityChe
 
     // 11. Phase 2B: Zero-Sync DeltaNet Gate Prep + QKV Split + Shared-Expert Sigmoid Gate
     {
-        let heads = 16;
-        let alpha_raw: Vec<f32> = (0..heads).map(|i| (i as f32) * 0.4 - 2.0).collect();
+        let heads = 17;
+        let mut alpha_raw: Vec<f32> = (0..heads).map(|i| (i as f32) * 0.4 - 2.0).collect();
+        alpha_raw[0] = 25.0;
+        alpha_raw[heads - 1] = -25.0;
         let beta_raw: Vec<f32> = (0..heads).map(|i| (i as f32) * 0.3 - 1.5).collect();
         let a_log: Vec<f32> = (0..heads).map(|i| -1.0 + (i as f32) * 0.05).collect();
         let dt_bias: Vec<f32> = (0..heads).map(|i| ((i as f32) * 0.2).sin() * 0.3).collect();
@@ -411,16 +416,14 @@ pub fn run_hip_parity(device_id: usize) -> Result<(String, String, Vec<ParityChe
             &a_log,
             &dt_bias,
         )?;
+        let d_alpha = ctx.upload_f32(&alpha_raw)?;
+        let d_beta_raw = ctx.upload_f32(&beta_raw)?;
+        let d_a_log = ctx.upload_f32(&a_log)?;
+        let d_dt_bias = ctx.upload_f32(&dt_bias)?;
         let d_dec = ctx.alloc_f32(heads)?;
         let d_beta = ctx.alloc_f32(heads)?;
         ctx.deltanet_prep_gates(
-            &d_dec,
-            &d_beta,
-            &ctx.upload_f32(&alpha_raw)?,
-            &ctx.upload_f32(&beta_raw)?,
-            &ctx.upload_f32(&a_log)?,
-            &ctx.upload_f32(&dt_bias)?,
-            heads,
+            &d_dec, &d_beta, &d_alpha, &d_beta_raw, &d_a_log, &d_dt_bias, heads,
         )?;
         ctx.sync()?;
         let mut gpu_dec = vec![0.0_f32; heads];
@@ -436,8 +439,8 @@ pub fn run_hip_parity(device_id: usize) -> Result<(String, String, Vec<ParityChe
             0.99999,
         ));
 
-        let qk_dim = 64;
-        let v_dim = 96;
+        let qk_dim = 97;
+        let v_dim = 71;
         let qkv: Vec<f32> = (0..(2 * qk_dim + v_dim))
             .map(|i| (i as f32) * 0.1 - 5.0)
             .collect();
@@ -465,14 +468,11 @@ pub fn run_hip_parity(device_id: usize) -> Result<(String, String, Vec<ParityChe
         let x: Vec<f32> = (0..n).map(|i| ((i as f32) * 0.05).sin() * 0.2).collect();
         let gw: Vec<f32> = (0..n).map(|i| ((i as f32) * 0.11).cos() * 0.2).collect();
         let d_dst = ctx.upload_f32(&cpu_dst)?;
+        let d_src = ctx.upload_f32(&src)?;
+        let d_x = ctx.upload_f32(&x)?;
+        let d_gw = ctx.upload_f32(&gw)?;
         sigmoid_gate_axpy(&mut cpu_dst, &src, &x, &gw)?;
-        ctx.sigmoid_gate_axpy(
-            &d_dst,
-            &ctx.upload_f32(&src)?,
-            &ctx.upload_f32(&x)?,
-            &ctx.upload_f32(&gw)?,
-            n,
-        )?;
+        ctx.sigmoid_gate_axpy(&d_dst, &d_src, &d_x, &d_gw, n)?;
         ctx.sync()?;
         let mut gpu_dst = vec![0.0_f32; n];
         d_dst.download_f32(&mut gpu_dst)?;
@@ -561,22 +561,15 @@ pub fn run_hip_parity(device_id: usize) -> Result<(String, String, Vec<ParityChe
         )?;
 
         let d_state = ctx.upload_f32(&init_state)?;
+        let d_q = ctx.upload_f32(&q)?;
+        let d_k = ctx.upload_f32(&k)?;
+        let d_v = ctx.upload_f32(&v)?;
+        let d_dec = ctx.upload_f32(&decays)?;
+        let d_beta = ctx.upload_f32(&betas)?;
         let d_out = ctx.alloc_f32(heads * seq_len * dv)?;
         let d_ws = ctx.alloc_f32(deltanet_chunk_prefill_workspace_elems(heads, dk, dv, 64))?;
         ctx.deltanet_chunk_prefill(
-            &d_state,
-            &d_out,
-            &ctx.upload_f32(&q)?,
-            &ctx.upload_f32(&k)?,
-            &ctx.upload_f32(&v)?,
-            &ctx.upload_f32(&decays)?,
-            &ctx.upload_f32(&betas)?,
-            &d_ws,
-            heads,
-            seq_len,
-            dk,
-            dv,
-            64,
+            &d_state, &d_out, &d_q, &d_k, &d_v, &d_dec, &d_beta, &d_ws, heads, seq_len, dk, dv, 64,
         )?;
         ctx.sync()?;
         let mut gpu_out = vec![0.0_f32; heads * seq_len * dv];
@@ -661,16 +654,9 @@ pub fn run_hip_parity(device_id: usize) -> Result<(String, String, Vec<ParityChe
             d_v,
             kv_rank,
         )?;
+        let d_w_uk_t = ctx.upload_f32(&w_uk_t)?;
         let d_q_abs = ctx.alloc_f32(heads * kv_rank)?;
-        ctx.mla_q_absorb(
-            &d_q_abs,
-            &d_q,
-            &ctx.upload_f32(&w_uk_t)?,
-            heads,
-            d_nope,
-            d_rope,
-            kv_rank,
-        )?;
+        ctx.mla_q_absorb(&d_q_abs, &d_q, &d_w_uk_t, heads, d_nope, d_rope, kv_rank)?;
 
         let ckv: Vec<f32> = (0..(seq_len * kv_rank))
             .map(|i| ((i as f32) * 0.013).sin() * 0.4)
@@ -692,19 +678,11 @@ pub fn run_hip_parity(device_id: usize) -> Result<(String, String, Vec<ParityChe
             kv_rank,
             scale,
         )?;
+        let d_cc = ctx.upload_f32(&ckv)?;
+        let d_kc = ctx.upload_f32(&kpe)?;
         let d_olat = ctx.alloc_f32(heads * kv_rank)?;
         ctx.mla_decode_dyn(
-            &d_olat,
-            &d_q_abs,
-            &d_q,
-            &ctx.upload_f32(&ckv)?,
-            &ctx.upload_f32(&kpe)?,
-            &d_step,
-            heads,
-            d_nope,
-            d_rope,
-            kv_rank,
-            scale,
+            &d_olat, &d_q_abs, &d_q, &d_cc, &d_kc, &d_step, heads, d_nope, d_rope, kv_rank, scale,
         )?;
         ctx.sync()?;
 
@@ -1033,7 +1011,19 @@ fn compare(
     max_err_limit: f32,
     min_cosine: f64,
 ) -> ParityCheck {
+    compare_with_rel(name, cpu, gpu, max_err_limit, 0.0, min_cosine)
+}
+
+fn compare_with_rel(
+    name: &'static str,
+    cpu: &[f32],
+    gpu: &[f32],
+    max_abs_limit: f32,
+    max_rel_limit: f32,
+    min_cosine: f64,
+) -> ParityCheck {
     let mut max_abs_err = 0.0_f32;
+    let mut max_ref_mag = 0.0_f32;
     let mut dot = 0.0_f64;
     let mut norm_a = 0.0_f64;
     let mut norm_b = 0.0_f64;
@@ -1042,15 +1032,20 @@ fn compare(
         if diff > max_abs_err {
             max_abs_err = diff;
         }
+        let mag = a.abs();
+        if mag > max_ref_mag {
+            max_ref_mag = mag;
+        }
         dot += f64::from(a) * f64::from(b);
         norm_a += f64::from(a) * f64::from(a);
         norm_b += f64::from(b) * f64::from(b);
     }
     let denom = norm_a.sqrt() * norm_b.sqrt();
     let cosine_sim = if denom > 0.0 { dot / denom } else { 1.0 };
+    let err_limit = max_abs_limit.max(max_rel_limit * max_ref_mag);
     let passed = max_abs_err.is_finite()
         && cosine_sim.is_finite()
-        && max_abs_err <= max_err_limit
+        && max_abs_err <= err_limit
         && cosine_sim >= min_cosine;
 
     ParityCheck {
@@ -1058,5 +1053,22 @@ fn compare(
         max_abs_err,
         cosine_sim,
         passed,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compare_with_rel_scales_tolerance_for_large_outputs() {
+        let cpu = [100.0_f32, -250.0, 180.0, 64.0];
+        let gpu_ok = [100.2_f32, -249.55, 179.7, 64.1];
+        let ok = compare_with_rel("q4k_dot4", &cpu, &gpu_ok, 5e-2, 1e-2, 0.999);
+        assert!(ok.passed);
+
+        let gpu_bad = [100.0_f32, -240.0, 180.0, 64.0];
+        let bad = compare_with_rel("q4k_dot4", &cpu, &gpu_bad, 5e-2, 1e-2, 0.999);
+        assert!(!bad.passed);
     }
 }

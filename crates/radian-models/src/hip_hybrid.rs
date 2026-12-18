@@ -407,6 +407,7 @@ impl HipHybridState {
         self.captured_graph.is_some()
             || self.head_graph.is_some()
             || self.mixer_graphs.iter().any(Option::is_some)
+            || self.shared_graphs.iter().any(Option::is_some)
     }
 
     pub fn invalidate_graph(&mut self) {
@@ -892,6 +893,7 @@ impl HipHybridModel {
                 .all(|l| matches!(l.mixer, GpuMixer::GatedDeltaNet { .. }));
 
         if !use_wy_batch {
+            let use_graph = use_graph && self.ctx.supports_graph_capture();
             let last = tokens.len() - 1;
             for (i, &tok) in tokens[..last].iter().enumerate() {
                 let _ = self.forward_token_impl(state, tok, start_pos + i, use_graph)?;
@@ -1177,13 +1179,30 @@ impl HipHybridModel {
                         }
                         &d_norm_thd
                     } else {
-                        self.ctx.head_rmsnorm(
-                            &d_out_thd,
-                            &weights.norm_weight,
-                            c * h,
-                            dv,
-                            cfg.rms_norm_eps,
-                        )?;
+                        if weights.norm_shared_per_head {
+                            self.ctx.head_rmsnorm(
+                                &d_out_thd,
+                                &weights.norm_weight,
+                                c * h,
+                                dv,
+                                cfg.rms_norm_eps,
+                            )?;
+                        } else {
+                            let stride = dv * 4;
+                            for ti in 0..c {
+                                for hi in 0..h {
+                                    self.ctx.head_rmsnorm_offset(
+                                        &d_out_thd,
+                                        (ti * h + hi) * stride,
+                                        &weights.norm_weight,
+                                        hi * stride,
+                                        1,
+                                        dv,
+                                        cfg.rms_norm_eps,
+                                    )?;
+                                }
+                            }
+                        }
                         &d_out_thd
                     };
 
@@ -1496,13 +1515,28 @@ impl HipHybridModel {
                     )?;
                     &state.dn_norm_out
                 } else {
-                    self.ctx.head_rmsnorm(
-                        &state.dn_out,
-                        &weights.norm_weight,
-                        weights.num_heads,
-                        weights.head_dim_v,
-                        cfg.rms_norm_eps,
-                    )?;
+                    if weights.norm_shared_per_head {
+                        self.ctx.head_rmsnorm(
+                            &state.dn_out,
+                            &weights.norm_weight,
+                            weights.num_heads,
+                            weights.head_dim_v,
+                            cfg.rms_norm_eps,
+                        )?;
+                    } else {
+                        let stride = weights.head_dim_v * 4;
+                        for h in 0..weights.num_heads {
+                            self.ctx.head_rmsnorm_offset(
+                                &state.dn_out,
+                                h * stride,
+                                &weights.norm_weight,
+                                h * stride,
+                                1,
+                                weights.head_dim_v,
+                                cfg.rms_norm_eps,
+                            )?;
+                        }
+                    }
                     &state.dn_out
                 };
 

@@ -683,8 +683,22 @@ impl HipContext {
         head_dim: usize,
         eps: f32,
     ) -> Result<()> {
-        let mut p_vec = vec.device_ptr();
-        let mut p_w = weight.device_ptr();
+        self.head_rmsnorm_offset(vec, 0, weight, 0, num_heads, head_dim, eps)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn head_rmsnorm_offset(
+        &self,
+        vec: &HipBuffer,
+        vec_byte_offset: usize,
+        weight: &HipBuffer,
+        weight_byte_offset: usize,
+        num_heads: usize,
+        head_dim: usize,
+        eps: f32,
+    ) -> Result<()> {
+        let mut p_vec = vec.device_ptr_at(vec_byte_offset)?;
+        let mut p_w = weight.device_ptr_at(weight_byte_offset)?;
         let mut hd = head_dim as c_int;
         let mut eps_f = eps;
         let mut params: [*mut c_void; 4] = [
