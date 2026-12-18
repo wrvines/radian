@@ -8,10 +8,11 @@ The engine is written in **Rust** for the host runtime (scheduler, memory tierin
 
 **Primary model focus:** **Hybrid Linear-Attention + Sparse MoE** architectures (interleaved Gated DeltaNet + periodic Full/Sparse Attention + fine-grained MoE + shared experts + MTP, e.g., Qwen3-Next, Qwen4-35B-A3B, Qwen3.8-Flash-Next, Inkling 2 Mini), alongside **Dense Transformers** (Llama 3, Qwen 2.5/3, Mistral), **Standard MoE** (Qwen3-MoE, Mixtral), and **DeepSeek-style MoE** (MLA + MTP).
 
-**Current Milestone:** **Phase 2A complete** (Phases 0, 1A–1C, and 2A landed on `main`).
-- **Completed:** `radian-core`, `radian-hal`, `radian-formats` (GGUF v2/v3 zero-copy reader, BPE tokenizer, Wave32 repacker), `radian-backend-cpu` (FP32/quantized golden oracle + causal `conv1d`, L2-norm, gated RMSNorm, chunkwise WY DeltaNet prefill, MoE top-k router), `radian-state` (Unified Checkpointed Hybrid State Manager with PagedAttention CoW KV blocks + Gated DeltaNet/Conv1D slabs + bit-exact rollback ring), `radian-backend-hip` (dynamic `libamdhip64.so` + per-`gfx` `.hsaco` compiler/cache + 29 Wave32 HIP kernels including RDNA 2/3/4 `dot4` `Q8_1` GEMV, multi-head Gated DeltaNet, MoE router, and HIP Graph capture/replay), `radian-backend-vulkan` (5 Tier 1–3 strict-FP32 GLSL shaders + `glslc`/`spirv-val` verifier), `radian-models` (`DenseModel`, `HipDenseModel` with `dot4` + HIP Graph capture, `HybridModel`, `HipHybridModel`), and `radian-cli` (`probe`, `inspect`, `run`, `bench`, `parity`, `verify-shaders`).
-- **Next Stage:** **Phase 2B → Phase 3** (see [docs/handoff.md](docs/handoff.md) and [Handoff to Next Stage](#handoff-to-next-stage-phase-2b--phase-3) below).
-- **Open Draft PR:** **PR #1** (`perf/skip-intermediate-prefill-logits`, CI green, 29/29 tests) skips unused final norm & vocab projections on intermediate prefill tokens (+29.1% CPU prefill); ready for `gfx1030`/`gfx1031` hardware verification before merging.
+**Current Milestone:** **Phase 2B implemented** (on `phase-2b`, [Draft PR #2](https://github.com/wrvines/radian/pull/2), implementation commit `d3e11e6`, GitHub Actions CI green; awaiting physical AMD GPU sign-off on `llmserver`; Phases 0, 1A–1C, and 2A landed on `main`).
+- **Completed:** `radian-core`, `radian-hal`, `radian-formats` (GGUF v2/v3 zero-copy reader with DeepSeek MLA metadata/schedule detection, BPE tokenizer, Wave32 repacker), `radian-backend-cpu` (FP32/quantized golden oracle + causal `conv1d`, L2-norm, gated RMSNorm, chunkwise WY DeltaNet prefill, `matmul_quant`, `sigmoid_gate_axpy`, strided RoPE, absorbed & decompressed MLA decode, MoE top-k router), `radian-state` (Unified Checkpointed Hybrid State Manager with PagedAttention CoW KV blocks + Gated DeltaNet/Conv1D slabs + bit-exact rollback ring), `radian-backend-hip` (dynamic `libamdhip64.so` + per-`gfx` `.hsaco` compiler/cache + 46 Wave32 HIP kernels including RDNA 2/3/4 `dot4` `Q8_1` GEMV, tiled/weight-reuse prefill GEMM, zero-sync DeltaNet prep/split + chunkwise WY prefill `C <= 64`, DeepSeek MLA absorbed decode, MoE router, and HIP Graph capture/replay), `radian-backend-vulkan` (dynamic `libvulkan.so.1` via `dlopen` + 12 Tier 1–3 strict-FP32 GLSL shaders + `glslc`/`spirv-val` verifier + `VulkanContext`/`VulkanCommandGraph` replay), `radian-models` (`DenseModel`, `HipDenseModel` with `dot4` + HIP Graph + batched prefill, `VulkanDenseModel` with command-graph replay, `HybridModel`, `HipHybridModel` with zero-sync DeltaNet, DeepSeek MLA, hybrid/segmented HIP Graphs, and batched prefill), and `radian-cli` (`probe`, `inspect`, `run`, `bench`, `parity --backend hip|vulkan`, `verify-shaders`).
+- **Next Stage:** **Physical `llmserver` sign-off → Phase 3** (see [docs/handoff.md](docs/handoff.md) and [Handoff to Next Stage](#handoff-to-next-stage-phase-2b--phase-3) below). Note that the Phase 2B docs and code live on `phase-2b` (`git fetch origin && git checkout phase-2b`), not `main` (`db18fdd`).
+- **Open Draft PR #2:** `phase-2b` (`https://github.com/wrvines/radian/pull/2`, CI green on `d3e11e6`, 34/34 tests locally incl. Mesa Lavapipe) — Phase 2B implementation; awaiting `gfx1030`/`gfx1031` hardware verification on `llmserver` before marking ready for merge.
+- **Open Draft PR #1:** `perf/skip-intermediate-prefill-logits` (CI green, 29/29 tests on `main` base) skips unused final norm & vocab projections on intermediate prefill tokens (+29.1% CPU prefill); ready for `gfx1030`/`gfx1031` hardware verification before merging (note minor overlap with `Runner::prefill_tokens` in `crates/radian-cli/src/main.rs`).
 
 ### Reference Development & Test Host (`llmserver`)
 
@@ -69,51 +70,57 @@ Always preserve these core design decisions unless explicitly revised:
 Implemented workspace crates (9 members in `Cargo.toml`):
 - `crates/radian-core/` — Fundamental types (`DType`, quant geometry, `AmdArch`, `HardwareTier`, `ModelConfig`, `ModelFamily`, `LayerKind`, `RadianError`). Keep dependency-light.
 - `crates/radian-hal/` — Backend/device/buffer/stream traits, `DeviceGroup`, `PlacementPlan`, and Linux DRM/KFD sysfs hardware prober (`probe_system`, `find_hipcc`, `find_in_path`).
-- `crates/radian-formats/` — Zero-copy GGUF v2/v3 reader + Resident Spine / Routed Expert footprint analyzer, BPE tokenizer, Wave32 Q4_0/Q8_0 repacker (`.strx` packer planned in Phase 3).
-- `crates/radian-backend-cpu/` — Golden FP32 reference + multi-threaded quantized matvec (`F32`, `F16`, `BF16`, `Q4_0`, `Q5_0`, `Q8_0`, `Q4_K`, `Q5_K`, `Q6_K`), GQA decode, causal `conv1d`, L2-norm, gated RMSNorm, Gated DeltaNet single-step & chunkwise WY prefill, MoE top-k router, `Q8_1` block quantization.
-- `crates/radian-state/` — Unified Checkpointed Hybrid State Manager: `KvBlockPool` (PagedAttention CoW refcounting), `DeltaNetLayerSlab`, and `HybridStateManager` with bounded checkpoint ring and bit-exact rollback.
-- `crates/radian-backend-hip/` — Dynamic `libamdhip64.so` loader (`ffi.rs`), per-`gfx` `hipcc --genco` compiler/cache (`compiler.rs`), compute stream + RAII `HipGraphHandle` capture/replay + 29 kernel dispatch wrappers (`runtime.rs`).
-- `crates/radian-backend-vulkan/` — Tier 1–3 GLSL → SPIR-V compiler/validator (`glslc` + `spirv-val`) for 5 shaders (ash compute execution runtime planned in Phase 2B).
-- `crates/radian-models/` — Explicit model runners: `DenseModel`, `HipDenseModel` (`dot4` + HIP Graph decode), `HybridModel` (Standard MoE + Hybrid DeltaNet-MoE backed by `radian-state`), `HipHybridModel` (in-VRAM MoE + DeltaNet GPU runner), and `Sampler`.
-- `crates/radian-cli/` — Main binary (`probe`, `inspect`, `run`, `bench`, `parity`, `verify-shaders`; stubs for Phase 3 `pack` and Phase 4 `serve`).
+- `crates/radian-formats/` — Zero-copy GGUF v2/v3 reader + hybrid/MLA `ModelConfig` & Resident Spine / Routed Expert footprint analyzer, BPE tokenizer, Wave32 Q4_0/Q8_0 repacker (`.strx` packer planned in Phase 3).
+- `crates/radian-backend-cpu/` — Golden FP32 reference + multi-threaded quantized matvec/matmul (`F32`, `F16`, `BF16`, `Q4_0`, `Q5_0`, `Q8_0`, `Q4_K`, `Q5_K`, `Q6_K`), GQA decode, causal `conv1d`, L2-norm, gated RMSNorm, Gated DeltaNet gate prep / single-step / chunkwise WY prefill, strided RoPE, absorbed & decompressed MLA decode, `sigmoid_gate_axpy`, MoE top-k router, `Q8_1` block quantization.
+- `crates/radian-state/` — Unified Checkpointed Hybrid State Manager: `KvBlockPool` (PagedAttention CoW refcounting, also storing compressed MLA `(c_kv, k_pe)` latents), `DeltaNetLayerSlab`, and `HybridStateManager` with bounded checkpoint ring and bit-exact rollback.
+- `crates/radian-backend-hip/` — Dynamic `libamdhip64.so` loader (`ffi.rs`), per-`gfx` `hipcc --genco` compiler/cache (`compiler.rs`), compute stream + RAII `HipGraphHandle` capture/replay + 46 kernel dispatch wrappers (`runtime.rs`).
+- `crates/radian-backend-vulkan/` — Dynamic `libvulkan.so.1` loader (`ffi.rs`), `VulkanContext`/`VulkanBuffer`/`VulkanCommandGraph` replay (`runtime.rs`) with `SUBGROUP_SIZE`/`USE_FP16`/`USE_DOT4`/`USE_COOPMAT` specialization constants, and Tier 1–3 GLSL → SPIR-V compiler/validator (`glslc` + `spirv-val`) for 12 strict-FP32 shaders.
+- `crates/radian-models/` — Explicit model runners: `DenseModel`, `HipDenseModel` (`dot4` + HIP Graph decode + chunked batched prefill), `VulkanDenseModel` (command-graph replay), `HybridModel` (Standard MoE + Hybrid DeltaNet-MoE + DeepSeek MLA backed by `radian-state`), `HipHybridModel` (zero-sync DeltaNet, DeepSeek MLA, hybrid/segmented HIP Graphs, chunked batched prefill), and `Sampler`.
+- `crates/radian-cli/` — Main binary (`probe`, `inspect`, `run`, `bench`, `parity --backend hip|vulkan`, `verify-shaders`; stubs for Phase 3 `pack` and Phase 4 `serve`).
 
 Kernel & doc directories:
-- `kernels/hip/radian_kernels.hip` — 29 hand-tuned Wave32 HIP C++ kernels compiled per `gfx` ISA into `.hsaco`.
-- `kernels/vulkan/*.comp` — 5 strict-FP32 Tier 1–3 GLSL 450 compute shaders (`gemv_f32`, `gemv_q4_0`, `silu_mul`, `deltanet_step`, `moe_axpy`).
+- `kernels/hip/radian_kernels.hip` — 46 hand-tuned Wave32 HIP C++ kernels compiled per `gfx` ISA into `.hsaco`.
+- `kernels/vulkan/*.comp` — 12 strict-FP32 Tier 1–3 GLSL 450 compute shaders (`gemv_f32`, `gemv_q4_0`, `gemv_q8_0`, `gemv_q4_k`, `silu_mul`, `add`, `rmsnorm`, `rope`, `kv_store`, `gqa_decode`, `deltanet_step`, `moe_axpy`).
 - `docs/architecture.md` — Complete design specification and phased roadmap.
-- `docs/handoff.md` — Single-page Phase 2A → 2B handoff guide, verification matrix, and PR #1 bring-up checklist.
+- `docs/handoff.md` — Single-page Phase 2B → Phase 3 handoff guide, honest verification matrix, and `llmserver` bring-up checklist.
 
 ---
 
 ## Handoff to Next Stage (Phase 2B → Phase 3)
 
 ### Current Verification Status (Honest Split)
-- **Verified on Linux `x86_64` CPU CI VM (no physical AMD GPU, `hipcc`, or `glslc`):**
+- **Verified on CPU-only Ubuntu 24.04 VM (`devbox`, 4 vCPUs, no physical AMD GPU or `hipcc`; `glslc` 2023.8, `spirv-tools` 2025.1~rc1, Mesa Lavapipe 25.2.8 / `llvmpipe` LLVM 20.1.2 CPU software Vulkan ICD):**
   - `cargo fmt --all -- --check` — pass
-  - `cargo clippy --workspace --all-targets -- -D warnings` — pass
-  - `cargo test --workspace` — **27/27 tests pass** (Paged KV CoW, WY chunkwise prefill vs sequential oracle across non-aligned lengths, Hybrid 3:1 DeltaNet+MoE bit-exact checkpoint/rollback parity, embedded HIP symbol checks, Tier 3 Vulkan shader invariant checks)
-  - `radian probe`, `radian probe --json`, `radian --help` — pass
+  - `cargo clippy --workspace --all-targets -- -D warnings` — pass (0 warnings)
+  - `cargo test --workspace` — **34/34 tests pass** (incl. Phase 2B CPU oracles, MLA absorbed vs decompressed & end-to-end rollback parity, Vulkan 1.1 LP64 ABI layout, Tier 3 shader invariants, and live Mesa Lavapipe compute/graph & `VulkanDenseModel` Wave32/Wave64 parity)
+  - `cargo build --release -p radian-cli`, `radian probe`, `radian probe --json`, `radian --help` — pass
+  - `radian verify-shaders` — **12/12 shaders `spirv-val=ok`**
+  - `radian parity --backend vulkan --device 0` — **11/11 checks pass** on **Mesa Lavapipe (CPU software Vulkan, not RADV/physical GPU)**
+  - `clang++ -x c++ -std=c++17 -fsyntax-only -Wall -Wextra` against stub HIP headers on `kernels/hip/radian_kernels.hip` — **0 warnings, 0 errors** *(syntax check only — NOT `hipcc` compilation!)*
+  - GitHub Actions CI (`Format, Clippy, Test & Probe`) on Draft PR #2 (`d3e11e6`) — **pass** (25s)
 - **Needs Hardware Verification on `llmserver` (`gfx1030` GPU 0 & `gfx1031` GPU 1):**
   ```bash
-  git pull origin main
+  git fetch origin && git checkout phase-2b
   cargo build --release -p radian-cli
   ./target/release/radian probe
-  ./target/release/radian parity --device 0
-  ./target/release/radian parity --device 1
+  ./target/release/radian parity --backend hip --device 0
+  ./target/release/radian parity --backend hip --device 1
+  ./target/release/radian parity --backend vulkan --device 0
   ./target/release/radian verify-shaders
-  ./target/release/radian bench <dense-or-moe.gguf> --backend hip --device 0 --pp 32 --tg 64
-  ./target/release/radian bench <dense-or-moe.gguf> --backend hip --device 0 --no-graph --pp 32 --tg 64
-  ./target/release/radian bench <dense-or-moe.gguf> --backend hip --device 0 --no-dot4 --pp 32 --tg 64
+  ./target/release/radian bench <dense-or-hybrid.gguf> --backend hip --device 0 --pp 64 --tg 64
+  ./target/release/radian bench <dense-or-hybrid.gguf> --backend hip --device 0 --no-graph --pp 64 --tg 64
+  ./target/release/radian bench <dense-or-hybrid.gguf> --backend hip --device 0 --no-dot4 --pp 64 --tg 64
+  ./target/release/radian bench <dense.gguf> --backend vulkan --device 0 --pp 32 --tg 32
   ```
-  *Note for hardware bring-up:* Check `radian_gemv_q4_0_dot4` and `radian_gemv_q4_k_dot4` compilation under `llmserver`'s ROCm `hipcc` for `gfx1030`/`gfx1031` (`__builtin_amdgcn_sdot4`) and verify `hip_graph_replay` passes on both GPUs.
+  *Note for hardware bring-up:* Confirm all 46 HIP kernels (including `dot4`, tiled/weight-reuse prefill GEMM, chunkwise WY DeltaNet, and DeepSeek MLA) compile cleanly under `/opt/rocm/bin/hipcc` for both `gfx1030` and `gfx1031`, verify `hip_graph_replay` and the 12 new Phase 2B HIP parity checks pass on both GPUs, and verify RADV hardware Vulkan parity + greedy output equivalence vs CPU/HIP.
 
 ### Ordered Next Priorities
 
-1. **Phase 2B — Complete Phase 2 Core:**
-   - **GPU DeltaNet Zero-Sync Path:** In `crates/radian-models/src/hip_hybrid.rs`, eliminate the temporary host downloads inside `GpuMixer::GatedDeltaNet` (decay/beta scalar computation and `[q, k, v]` split) by adding two tiny HIP kernels (`radian_deltanet_prep_gates_f32` and `radian_split_qkv_f32` or offset views), plus GPU-side shared-expert sigmoid gate and HIP Graph capture for `HipHybridModel` DeltaNet layers.
-   - **GPU Chunkwise WY Prefill & Batched Prefill GEMM:** Add HIP chunkwise WY prefill (`C = 64`) for Gated DeltaNet layers and tiled/WMMA prefill GEMM so long prompts don't run token-by-token GEMV.
-   - **DeepSeek MLA Runner:** Implement `MlaAttention` compressed latent KV projection (`attn_q_a`, `attn_q_b`, `attn_kv_a_mqa`, `attn_kv_b`, decoupled RoPE) in `HybridModel` and `HipHybridModel` with CPU oracle parity tests.
-   - **Vulkan Compute Execution Runtime:** Add `ash` runtime dispatch in `crates/radian-backend-vulkan/` (buffer alloc, pipeline creation with `SUBGROUP_SIZE`/`USE_FP16`/`USE_DOT4` specialization constants, command buffer capture) so Tier 2/3 GPUs (`gfx101x`, `gfx90x`, `gfx803`) execute end-to-end.
+1. **Phase 2B — Complete Phase 2 Core (implemented on `phase-2b`, pending `llmserver` sign-off):**
+   - **Zero-Sync GPU DeltaNet & Hybrid HIP Graphs:** Implemented (`radian_deltanet_prep_gates_f32`, `radian_split_qkv_f32`, `radian_sigmoid_gate_axpy_f32`, removed host staging buffers from `HipHybridModel`, added full-model and segmented HIP Graph capture around MoE top-k).
+   - **GPU Chunkwise WY Prefill & Batched Prefill GEMM:** Implemented (`radian_deltanet_chunk_wy_f32` with `C <= 64`, 32×32 LDS-tiled `F32`/`F16` GEMM, Wave32 8-token register-blocked `Q4_0`/`Q8_0`/`Q4_K` GEMM, wired into `HipDenseModel::prefill_tokens` and `HipHybridModel::prefill_tokens`). *Deferred:* RDNA 3/4 WMMA intrinsics (requires `gfx11`/`gfx12` hardware & `hipcc` due to changed operand widths between `gfx11` and `gfx12`).
+   - **DeepSeek MLA Runner:** Implemented (`ModelConfig` MLA fields, GGUF parsing/schedule detection preserving DeepSeek-V1, compressed latent KV cache + matrix absorption in `HybridModel` and `HipHybridModel`, plus CPU oracle parity & rollback tests).
+   - **Vulkan Compute Execution Runtime:** Implemented using dynamic `libvulkan.so.1` via `dlopen` (preserving zero external crates.io dependencies) with `SUBGROUP_SIZE`/`USE_FP16`/`USE_DOT4`/`USE_COOPMAT` specialization constants, `VulkanCommandGraph` replay, 12 strict-FP32 Tier 1–3 shaders, `VulkanDenseModel`, and `radian parity --backend vulkan`.
 
 2. **Phase 3 — Strata 3-Tier Expert Caching, NVMe `io_uring`, MTP & Multi-GPU:**
    - **`.strx` 4KB Expert Packer (`radian-formats` + `radian pack`):** Convert GGUF routed experts into 4KB-aligned contiguous Wave32-repacked expert blobs with co-activation metadata.

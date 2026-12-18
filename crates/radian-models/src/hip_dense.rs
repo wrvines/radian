@@ -246,6 +246,277 @@ impl HipDenseModel {
         self.forward_token_impl(state, token_id, pos, self.ctx.supports_graph_capture())
     }
 
+    /// Prefill a slice of prompt tokens starting at `start_pos` using chunked batched GEMM
+    /// (`gemm_quant`, chunk size 64) for linear projections, returning the final token's logits.
+    pub fn prefill_tokens<'a>(
+        &self,
+        state: &'a mut HipDenseState,
+        tokens: &[u32],
+        start_pos: usize,
+        use_graph: bool,
+    ) -> Result<&'a [f32]> {
+        if tokens.is_empty() {
+            return Err(RadianError::InvalidShape(
+                "prefill_tokens requires at least one token".into(),
+            ));
+        }
+        if start_pos + tokens.len() > state.max_seq_len {
+            return Err(RadianError::InvalidShape(format!(
+                "prefill range {}..{} exceeds GPU state max_seq_len {}",
+                start_pos,
+                start_pos + tokens.len(),
+                state.max_seq_len
+            )));
+        }
+        if tokens.len() == 1 {
+            return if use_graph {
+                self.forward_token_graphed(state, tokens[0], start_pos)
+            } else {
+                self.forward_token(state, tokens[0], start_pos)
+            };
+        }
+
+        const CHUNK: usize = 64;
+        let cfg = &self.config;
+        let hidden = cfg.hidden_size;
+        let q_dim = cfg.num_attention_heads * cfg.head_dim;
+        let kv_dim = cfg.num_kv_heads * cfg.head_dim;
+        let max_inter = self
+            .layers
+            .iter()
+            .map(|l| l.w_gate.rows)
+            .max()
+            .unwrap_or(cfg.intermediate_size)
+            .max(1);
+        let max_c = tokens.len().min(CHUNK);
+
+        let d_x = self.ctx.alloc_f32(max_c * hidden)?;
+        let d_xb = self.ctx.alloc_f32(max_c * hidden)?;
+        let d_q = self.ctx.alloc_f32(max_c * q_dim)?;
+        let d_k = self.ctx.alloc_f32(max_c * kv_dim)?;
+        let d_v = self.ctx.alloc_f32(max_c * kv_dim)?;
+        let d_attn = self.ctx.alloc_f32(max_c * q_dim)?;
+        let d_proj = self.ctx.alloc_f32(max_c * hidden)?;
+        let d_gate = self.ctx.alloc_f32(max_c * max_inter)?;
+        let d_up = self.ctx.alloc_f32(max_c * max_inter)?;
+        let mut host_x = vec![0.0_f32; max_c * hidden];
+
+        let mut offset = 0_usize;
+        while offset < tokens.len() {
+            let c = (tokens.len() - offset).min(CHUNK);
+            let base_pos = start_pos + offset;
+            for (ti, &tok) in tokens[offset..offset + c].iter().enumerate() {
+                embedding_lookup(
+                    &mut host_x[ti * hidden..(ti + 1) * hidden],
+                    &self.token_embd_host.data,
+                    self.token_embd_host.ggml_type,
+                    self.token_embd_host.cols,
+                    tok,
+                )?;
+            }
+            self.ctx.upload_f32_async(&d_x, &host_x[..c * hidden])?;
+
+            for (layer_idx, layer) in self.layers.iter().enumerate() {
+                self.ctx.rmsnorm_rows(
+                    &d_xb,
+                    &d_x,
+                    &layer.attn_norm,
+                    c,
+                    hidden,
+                    cfg.rms_norm_eps,
+                )?;
+                self.ctx.gemm_quant(
+                    &d_q,
+                    &layer.wq.buf,
+                    layer.wq.ggml_type,
+                    layer.wq.rows,
+                    c,
+                    layer.wq.cols,
+                    &d_xb,
+                )?;
+                self.ctx.gemm_quant(
+                    &d_k,
+                    &layer.wk.buf,
+                    layer.wk.ggml_type,
+                    layer.wk.rows,
+                    c,
+                    layer.wk.cols,
+                    &d_xb,
+                )?;
+                self.ctx.gemm_quant(
+                    &d_v,
+                    &layer.wv.buf,
+                    layer.wv.ggml_type,
+                    layer.wv.rows,
+                    c,
+                    layer.wv.cols,
+                    &d_xb,
+                )?;
+
+                if let Some(bias) = &layer.bq {
+                    for ti in 0..c {
+                        self.ctx
+                            .add_inplace_offset(&d_q, ti * q_dim * 4, bias, q_dim)?;
+                    }
+                }
+                if let Some(bias) = &layer.bk {
+                    for ti in 0..c {
+                        self.ctx
+                            .add_inplace_offset(&d_k, ti * kv_dim * 4, bias, kv_dim)?;
+                    }
+                }
+                if let Some(bias) = &layer.bv {
+                    for ti in 0..c {
+                        self.ctx
+                            .add_inplace_offset(&d_v, ti * kv_dim * 4, bias, kv_dim)?;
+                    }
+                }
+                if let Some(qn) = &layer.q_norm {
+                    self.ctx.head_rmsnorm(
+                        &d_q,
+                        qn,
+                        c * cfg.num_attention_heads,
+                        cfg.head_dim,
+                        cfg.rms_norm_eps,
+                    )?;
+                }
+                if let Some(kn) = &layer.k_norm {
+                    self.ctx.head_rmsnorm(
+                        &d_k,
+                        kn,
+                        c * cfg.num_kv_heads,
+                        cfg.head_dim,
+                        cfg.rms_norm_eps,
+                    )?;
+                }
+
+                for ti in 0..c {
+                    let pos = base_pos + ti;
+                    self.ctx.rope_inplace_offset(
+                        &d_q,
+                        ti * q_dim * 4,
+                        cfg.num_attention_heads,
+                        cfg.head_dim,
+                        pos,
+                        cfg.rope_theta,
+                        self.neox_rope,
+                    )?;
+                    self.ctx.rope_inplace_offset(
+                        &d_k,
+                        ti * kv_dim * 4,
+                        cfg.num_kv_heads,
+                        cfg.head_dim,
+                        pos,
+                        cfg.rope_theta,
+                        self.neox_rope,
+                    )?;
+                    self.ctx.kv_store_offset(
+                        &state.k_caches[layer_idx],
+                        &state.v_caches[layer_idx],
+                        &d_k,
+                        ti * kv_dim * 4,
+                        &d_v,
+                        ti * kv_dim * 4,
+                        pos,
+                        kv_dim,
+                    )?;
+                    self.ctx.gqa_decode_offset(
+                        &d_attn,
+                        ti * q_dim * 4,
+                        &d_q,
+                        ti * q_dim * 4,
+                        &state.k_caches[layer_idx],
+                        &state.v_caches[layer_idx],
+                        pos + 1,
+                        cfg.num_attention_heads,
+                        cfg.num_kv_heads,
+                        cfg.head_dim,
+                    )?;
+                }
+
+                self.ctx.gemm_quant(
+                    &d_proj,
+                    &layer.wo.buf,
+                    layer.wo.ggml_type,
+                    layer.wo.rows,
+                    c,
+                    layer.wo.cols,
+                    &d_attn,
+                )?;
+                self.ctx.add_inplace(&d_x, &d_proj, c * hidden)?;
+
+                self.ctx
+                    .rmsnorm_rows(&d_xb, &d_x, &layer.ffn_norm, c, hidden, cfg.rms_norm_eps)?;
+                let inter = layer.w_gate.rows;
+                self.ctx.gemm_quant(
+                    &d_gate,
+                    &layer.w_gate.buf,
+                    layer.w_gate.ggml_type,
+                    inter,
+                    c,
+                    layer.w_gate.cols,
+                    &d_xb,
+                )?;
+                self.ctx.gemm_quant(
+                    &d_up,
+                    &layer.w_up.buf,
+                    layer.w_up.ggml_type,
+                    inter,
+                    c,
+                    layer.w_up.cols,
+                    &d_xb,
+                )?;
+                self.ctx.silu_mul_inplace(&d_gate, &d_up, c * inter)?;
+                self.ctx.gemm_quant(
+                    &d_proj,
+                    &layer.w_down.buf,
+                    layer.w_down.ggml_type,
+                    layer.w_down.rows,
+                    c,
+                    layer.w_down.cols,
+                    &d_gate,
+                )?;
+                self.ctx.add_inplace(&d_x, &d_proj, c * hidden)?;
+            }
+
+            if offset + c == tokens.len() {
+                self.ctx
+                    .copy_d2d_async(&state.x, 0, &d_x, (c - 1) * hidden * 4, hidden * 4)?;
+            }
+            // Keep host_x alive until async upload finishes before next chunk overwrites it.
+            self.ctx.sync()?;
+            offset += c;
+        }
+
+        self.ctx.rmsnorm(
+            &state.xb,
+            &state.x,
+            &self.output_norm,
+            hidden,
+            cfg.rms_norm_eps,
+        )?;
+        let head = self
+            .output_head
+            .as_ref()
+            .or(self.token_embd_gpu.as_ref())
+            .ok_or_else(|| RadianError::InvalidConfig("missing GPU output head".into()))?;
+        let head_dot4 = self.use_dot4 && head.supports_dot4();
+        if head_dot4 {
+            self.ctx.quantize_q8_1(&state.x_q8, &state.xb, hidden)?;
+        }
+        gemv_maybe_dot4(
+            &self.ctx,
+            &state.logits_gpu,
+            head,
+            &state.xb,
+            &state.x_q8,
+            head_dot4,
+        )?;
+        self.ctx.sync()?;
+        state.logits_gpu.download_f32(&mut state.logits_host)?;
+        Ok(&state.logits_host)
+    }
+
     fn forward_token_impl<'a>(
         &self,
         state: &'a mut HipDenseState,

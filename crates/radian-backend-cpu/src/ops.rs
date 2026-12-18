@@ -757,6 +757,368 @@ pub fn quantize_q8_1(x: &[f32]) -> Result<Vec<BlockQ8_1>> {
     Ok(blocks)
 }
 
+/// Compute per-head Gated DeltaNet decay and beta scalars from raw projections.
+///
+/// - `out_decays[h] = exp(-exp(a_log[h]) * softplus(alpha_raw[h] + dt_bias[h])).clamp(0, 1)`
+/// - `out_betas[h] = sigmoid(beta_raw[h])`
+pub fn deltanet_prep_gates(
+    out_decays: &mut [f32],
+    out_betas: &mut [f32],
+    alpha_raw: &[f32],
+    beta_raw: &[f32],
+    a_log: &[f32],
+    dt_bias: &[f32],
+) -> Result<()> {
+    let n = alpha_raw.len();
+    if out_decays.len() != n
+        || out_betas.len() != n
+        || beta_raw.len() != n
+        || a_log.len() != n
+        || dt_bias.len() != n
+    {
+        return Err(RadianError::InvalidShape(
+            "deltanet_prep_gates length mismatch".into(),
+        ));
+    }
+    for h in 0..n {
+        let a_val = alpha_raw[h] + dt_bias[h];
+        let softplus = if a_val > 20.0 {
+            a_val
+        } else {
+            a_val.exp().ln_1p()
+        };
+        out_decays[h] = (-a_log[h].exp() * softplus).exp().clamp(0.0, 1.0);
+        out_betas[h] = 1.0_f32 / (1.0_f32 + (-beta_raw[h]).exp());
+    }
+    Ok(())
+}
+
+/// Multi-head chunkwise parallel Gated DeltaNet prefill using the WY representation.
+///
+/// Uses **head-major** layout matching `radian_deltanet_chunk_wy_f32`:
+/// - `states`: `[num_heads, dk, dv]`
+/// - `out`, `v`: `[num_heads, seq_len, dv]`
+/// - `q`, `k`: `[num_heads, seq_len, dk]`
+/// - `decays`, `betas`: `[num_heads, seq_len]`
+#[allow(clippy::too_many_arguments)]
+pub fn deltanet_multihead_chunk_prefill_ref(
+    states: &mut [f32],
+    out: &mut [f32],
+    q: &[f32],
+    k: &[f32],
+    v: &[f32],
+    decays: &[f32],
+    betas: &[f32],
+    num_heads: usize,
+    seq_len: usize,
+    dk: usize,
+    dv: usize,
+    chunk_size: usize,
+) -> Result<()> {
+    if states.len() != num_heads * dk * dv
+        || out.len() != num_heads * seq_len * dv
+        || q.len() != num_heads * seq_len * dk
+        || k.len() != num_heads * seq_len * dk
+        || v.len() != num_heads * seq_len * dv
+        || decays.len() != num_heads * seq_len
+        || betas.len() != num_heads * seq_len
+    {
+        return Err(RadianError::InvalidShape(
+            "deltanet_multihead_chunk_prefill_ref dimension mismatch".into(),
+        ));
+    }
+    for h in 0..num_heads {
+        deltanet_chunk_prefill_ref(
+            &mut states[h * dk * dv..(h + 1) * dk * dv],
+            &mut out[h * seq_len * dv..(h + 1) * seq_len * dv],
+            &q[h * seq_len * dk..(h + 1) * seq_len * dk],
+            &k[h * seq_len * dk..(h + 1) * seq_len * dk],
+            &v[h * seq_len * dv..(h + 1) * seq_len * dv],
+            &decays[h * seq_len..(h + 1) * seq_len],
+            &betas[h * seq_len..(h + 1) * seq_len],
+            seq_len,
+            dk,
+            dv,
+            chunk_size,
+        )?;
+    }
+    Ok(())
+}
+
+/// Batched quantized matrix multiply: `out[t, r] = dot(W[r, :], x[t, :])`.
+///
+/// - `weights`: `[m_rows, k_cols]` row-major quantized
+/// - `x`: `[n_tokens, k_cols]` token-major FP32
+/// - `out`: `[n_tokens, m_rows]` token-major FP32
+#[allow(clippy::too_many_arguments)]
+pub fn matmul_quant(
+    out: &mut [f32],
+    weights: &[u8],
+    ggml_type: GgmlType,
+    m_rows: usize,
+    n_tokens: usize,
+    k_cols: usize,
+    x: &[f32],
+    num_threads: usize,
+) -> Result<()> {
+    if out.len() != n_tokens * m_rows || x.len() != n_tokens * k_cols {
+        return Err(RadianError::InvalidShape(format!(
+            "matmul_quant shape mismatch: out={} ({n_tokens}x{m_rows}), x={} ({n_tokens}x{k_cols})",
+            out.len(),
+            x.len()
+        )));
+    }
+    for t in 0..n_tokens {
+        matvec_quant(
+            &mut out[t * m_rows..(t + 1) * m_rows],
+            weights,
+            ggml_type,
+            m_rows,
+            k_cols,
+            &x[t * k_cols..(t + 1) * k_cols],
+            num_threads,
+        )?;
+    }
+    Ok(())
+}
+
+/// Sigmoid-gated vector accumulation: `dst[i] += sigmoid(dot(x, gate_w)) * src[i]`.
+pub fn sigmoid_gate_axpy(dst: &mut [f32], src: &[f32], x: &[f32], gate_w: &[f32]) -> Result<()> {
+    if dst.len() != src.len() || x.len() != gate_w.len() {
+        return Err(RadianError::InvalidShape(
+            "sigmoid_gate_axpy length mismatch".into(),
+        ));
+    }
+    let dot: f32 = x.iter().zip(gate_w.iter()).map(|(a, b)| a * b).sum();
+    let scale = 1.0_f32 / (1.0_f32 + (-dot).exp());
+    axpy_inplace(dst, src, scale)
+}
+
+/// Apply RoPE in-place to a contiguous sub-slice `[offset .. offset + rope_dim]` inside each
+/// head of stride `head_stride` (used for DeepSeek MLA decoupled RoPE).
+#[allow(clippy::too_many_arguments)]
+pub fn rope_strided_inplace(
+    data: &mut [f32],
+    num_heads: usize,
+    head_stride: usize,
+    offset: usize,
+    rope_dim: usize,
+    pos: usize,
+    rope_theta: f32,
+    neox_style: bool,
+) -> Result<()> {
+    if rope_dim % 2 != 0 || offset + rope_dim > head_stride || data.len() < num_heads * head_stride
+    {
+        return Err(RadianError::InvalidShape(format!(
+            "rope_strided_inplace shape mismatch: len={}, heads={num_heads}, stride={head_stride}, offset={offset}, rope_dim={rope_dim}",
+            data.len()
+        )));
+    }
+    if rope_dim == 0 {
+        return Ok(());
+    }
+    let half = rope_dim / 2;
+    let pos_f = pos as f32;
+    let dim_f = rope_dim as f32;
+    for head in 0..num_heads {
+        let base = head * head_stride + offset;
+        for i in 0..half {
+            let freq = 1.0_f32 / rope_theta.powf((2 * i) as f32 / dim_f);
+            let angle = pos_f * freq;
+            let (sin_a, cos_a) = angle.sin_cos();
+            let (idx0, idx1) = if neox_style {
+                (base + i, base + i + half)
+            } else {
+                (base + 2 * i, base + 2 * i + 1)
+            };
+            let v0 = data[idx0];
+            let v1 = data[idx1];
+            data[idx0] = v0 * cos_a - v1 * sin_a;
+            data[idx1] = v0 * sin_a + v1 * cos_a;
+        }
+    }
+    Ok(())
+}
+
+/// Absorb DeepSeek MLA `W_uk` into `q_nope`: `out_q_abs[h] = W_uk[h]^T @ q_nope[h]`.
+///
+/// `q` is laid out as `[num_heads, d_nope + d_rope]` where `q_nope` occupies the leading `d_nope`.
+/// `w_kvb` is laid out as `[num_heads * (d_nope + d_v), kv_lora_rank]` quantized row-major,
+/// where each head's first `d_nope` rows are `W_uk[h]` and remaining `d_v` rows are `W_uv[h]`.
+#[allow(clippy::too_many_arguments)]
+pub fn mla_q_absorb(
+    out_q_abs: &mut [f32],
+    q: &[f32],
+    w_kvb: &[u8],
+    w_kvb_type: GgmlType,
+    num_heads: usize,
+    d_nope: usize,
+    d_rope: usize,
+    d_v: usize,
+    kv_lora_rank: usize,
+) -> Result<()> {
+    let q_stride = d_nope + d_rope;
+    let stride = row_bytes(w_kvb_type, kv_lora_rank)?;
+    let head_rows = d_nope + d_v;
+    if out_q_abs.len() != num_heads * kv_lora_rank
+        || q.len() != num_heads * q_stride
+        || w_kvb.len() < num_heads * head_rows * stride
+    {
+        return Err(RadianError::InvalidShape(
+            "mla_q_absorb dimension mismatch".into(),
+        ));
+    }
+    out_q_abs.fill(0.0);
+    let mut row_tmp = vec![0.0_f32; kv_lora_rank];
+    for h in 0..num_heads {
+        let qh = &q[h * q_stride..h * q_stride + d_nope];
+        let dst = &mut out_q_abs[h * kv_lora_rank..(h + 1) * kv_lora_rank];
+        let base_row = h * head_rows;
+        for (d, &qv) in qh.iter().enumerate() {
+            let r_off = (base_row + d) * stride;
+            dequantize_row(
+                &w_kvb[r_off..r_off + stride],
+                w_kvb_type,
+                kv_lora_rank,
+                &mut row_tmp,
+            )?;
+            for (acc, &w) in dst.iter_mut().zip(row_tmp.iter()) {
+                *acc += qv * w;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// DeepSeek MLA absorbed single-token decode over compressed latent KV caches.
+///
+/// Computes per head `h`:
+/// - `score[t] = (dot(q_abs[h], ckv_cache[t]) + dot(q_pe[h], kpe_cache[t])) * scale`
+/// - `probs = softmax(score[0..seq_len])`
+/// - `out_latent[h] = sum_t probs[t] * ckv_cache[t]`
+#[allow(clippy::too_many_arguments)]
+pub fn mla_attention_decode(
+    out_latent: &mut [f32],
+    q_abs: &[f32],
+    q: &[f32],
+    ckv_cache: &[f32],
+    kpe_cache: &[f32],
+    seq_len: usize,
+    num_heads: usize,
+    d_nope: usize,
+    d_rope: usize,
+    kv_lora_rank: usize,
+    scale: f32,
+) -> Result<()> {
+    let q_stride = d_nope + d_rope;
+    if seq_len == 0
+        || out_latent.len() != num_heads * kv_lora_rank
+        || q_abs.len() != num_heads * kv_lora_rank
+        || q.len() != num_heads * q_stride
+        || ckv_cache.len() < seq_len * kv_lora_rank
+        || kpe_cache.len() < seq_len * d_rope
+    {
+        return Err(RadianError::InvalidShape(
+            "mla_attention_decode dimension mismatch".into(),
+        ));
+    }
+    let mut scores = vec![0.0_f32; seq_len];
+    for h in 0..num_heads {
+        let qa = &q_abs[h * kv_lora_rank..(h + 1) * kv_lora_rank];
+        let qpe = &q[h * q_stride + d_nope..(h + 1) * q_stride];
+        for (t, score) in scores.iter_mut().enumerate() {
+            let ckv = &ckv_cache[t * kv_lora_rank..(t + 1) * kv_lora_rank];
+            let kpe = &kpe_cache[t * d_rope..(t + 1) * d_rope];
+            let dot_c: f32 = qa.iter().zip(ckv.iter()).map(|(a, b)| a * b).sum();
+            let dot_p: f32 = qpe.iter().zip(kpe.iter()).map(|(a, b)| a * b).sum();
+            *score = (dot_c + dot_p) * scale;
+        }
+        softmax_inplace(&mut scores);
+        let dst = &mut out_latent[h * kv_lora_rank..(h + 1) * kv_lora_rank];
+        dst.fill(0.0);
+        for (t, &p) in scores.iter().enumerate() {
+            let ckv = &ckv_cache[t * kv_lora_rank..(t + 1) * kv_lora_rank];
+            for (o, &c) in dst.iter_mut().zip(ckv.iter()) {
+                *o += p * c;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Naive decompressed DeepSeek MLA reference oracle (explicitly materializes `K_nope` and `V`
+/// via `W_kvb @ c_kv[t]` for every position `t`). Used to validate absorbed MLA decode parity.
+#[allow(clippy::too_many_arguments)]
+pub fn mla_attention_decompressed_ref(
+    out: &mut [f32],
+    q: &[f32],
+    ckv_cache: &[f32],
+    kpe_cache: &[f32],
+    w_kvb: &[f32],
+    seq_len: usize,
+    num_heads: usize,
+    d_nope: usize,
+    d_rope: usize,
+    d_v: usize,
+    kv_lora_rank: usize,
+    scale: f32,
+) -> Result<()> {
+    let q_stride = d_nope + d_rope;
+    let head_rows = d_nope + d_v;
+    if seq_len == 0
+        || out.len() != num_heads * d_v
+        || q.len() != num_heads * q_stride
+        || ckv_cache.len() < seq_len * kv_lora_rank
+        || kpe_cache.len() < seq_len * d_rope
+        || w_kvb.len() != num_heads * head_rows * kv_lora_rank
+    {
+        return Err(RadianError::InvalidShape(
+            "mla_attention_decompressed_ref dimension mismatch".into(),
+        ));
+    }
+    let mut scores = vec![0.0_f32; seq_len];
+    let mut k_nope_all = vec![0.0_f32; seq_len * num_heads * d_nope];
+    let mut v_all = vec![0.0_f32; seq_len * num_heads * d_v];
+    for t in 0..seq_len {
+        let ckv = &ckv_cache[t * kv_lora_rank..(t + 1) * kv_lora_rank];
+        for h in 0..num_heads {
+            let base_row = h * head_rows;
+            for d in 0..d_nope {
+                let row = &w_kvb[(base_row + d) * kv_lora_rank..(base_row + d + 1) * kv_lora_rank];
+                k_nope_all[(t * num_heads + h) * d_nope + d] =
+                    row.iter().zip(ckv.iter()).map(|(a, b)| a * b).sum();
+            }
+            for d in 0..d_v {
+                let row = &w_kvb[(base_row + d_nope + d) * kv_lora_rank
+                    ..(base_row + d_nope + d + 1) * kv_lora_rank];
+                v_all[(t * num_heads + h) * d_v + d] =
+                    row.iter().zip(ckv.iter()).map(|(a, b)| a * b).sum();
+            }
+        }
+    }
+    for h in 0..num_heads {
+        let qn = &q[h * q_stride..h * q_stride + d_nope];
+        let qpe = &q[h * q_stride + d_nope..(h + 1) * q_stride];
+        for (t, score) in scores.iter_mut().enumerate() {
+            let kn = &k_nope_all[(t * num_heads + h) * d_nope..(t * num_heads + h + 1) * d_nope];
+            let kpe = &kpe_cache[t * d_rope..(t + 1) * d_rope];
+            let dot_n: f32 = qn.iter().zip(kn.iter()).map(|(a, b)| a * b).sum();
+            let dot_p: f32 = qpe.iter().zip(kpe.iter()).map(|(a, b)| a * b).sum();
+            *score = (dot_n + dot_p) * scale;
+        }
+        softmax_inplace(&mut scores);
+        let dst = &mut out[h * d_v..(h + 1) * d_v];
+        dst.fill(0.0);
+        for (t, &p) in scores.iter().enumerate() {
+            let vt = &v_all[(t * num_heads + h) * d_v..(t * num_heads + h + 1) * d_v];
+            for (o, &v) in dst.iter_mut().zip(vt.iter()) {
+                *o += p * v;
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -927,5 +1289,189 @@ mod tests {
         assert_eq!(routed[1].expert_idx, 3);
         assert!((routed[0].weight + routed[1].weight - 1.0).abs() < 1e-6);
         assert!(routed[0].weight > routed[1].weight);
+    }
+
+    #[test]
+    fn phase2b_deltanet_prep_gates_and_matmul_and_strided_rope() {
+        let alpha_raw = [-2.0_f32, 0.5, 25.0];
+        let beta_raw = [-1.0_f32, 0.0, 2.0];
+        let a_log = [-1.5_f32, 0.0, -0.5];
+        let dt_bias = [0.2_f32, -0.1, 0.0];
+        let mut decays = [0.0_f32; 3];
+        let mut betas = [0.0_f32; 3];
+        deltanet_prep_gates(
+            &mut decays,
+            &mut betas,
+            &alpha_raw,
+            &beta_raw,
+            &a_log,
+            &dt_bias,
+        )
+        .unwrap();
+        for &d in &decays {
+            assert!((0.0..=1.0).contains(&d) && d.is_finite());
+        }
+        assert!((betas[1] - 0.5).abs() < 1e-6);
+        assert!(betas[2] > betas[1] && betas[1] > betas[0]);
+
+        // matmul_quant matches per-token matvec_quant
+        let m = 5;
+        let n = 4;
+        let k = 6;
+        let w_f32: Vec<f32> = (0..(m * k))
+            .map(|i| ((i * 7) % 13) as f32 * 0.1 - 0.5)
+            .collect();
+        let w_bytes: Vec<u8> = w_f32.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let x: Vec<f32> = (0..(n * k))
+            .map(|i| ((i * 11) % 17) as f32 * 0.05)
+            .collect();
+        let mut out = vec![0.0_f32; n * m];
+        matmul_quant(&mut out, &w_bytes, GgmlType::F32, m, n, k, &x, 1).unwrap();
+        for t in 0..n {
+            let mut ref_row = vec![0.0_f32; m];
+            matvec_quant(
+                &mut ref_row,
+                &w_bytes,
+                GgmlType::F32,
+                m,
+                k,
+                &x[t * k..(t + 1) * k],
+                1,
+            )
+            .unwrap();
+            for (a, b) in out[t * m..(t + 1) * m].iter().zip(ref_row.iter()) {
+                assert!((a - b).abs() < 1e-6);
+            }
+        }
+
+        // strided RoPE leaves leading d_nope untouched and matches rope_inplace on trailing d_rope
+        let heads = 2;
+        let d_nope = 3;
+        let d_rope = 4;
+        let stride = d_nope + d_rope;
+        let mut data: Vec<f32> = (0..(heads * stride))
+            .map(|i| (i as f32) * 0.25 + 0.1)
+            .collect();
+        let orig = data.clone();
+        rope_strided_inplace(&mut data, heads, stride, d_nope, d_rope, 5, 10_000.0, true).unwrap();
+        for h in 0..heads {
+            assert_eq!(
+                &data[h * stride..h * stride + d_nope],
+                &orig[h * stride..h * stride + d_nope]
+            );
+            let mut rope_ref = orig[h * stride + d_nope..(h + 1) * stride].to_vec();
+            rope_inplace(&mut rope_ref, 1, d_rope, 5, 10_000.0, true).unwrap();
+            for (a, b) in data[h * stride + d_nope..(h + 1) * stride]
+                .iter()
+                .zip(rope_ref.iter())
+            {
+                assert!((a - b).abs() < 1e-6);
+            }
+        }
+
+        // sigmoid_gate_axpy
+        let mut dst = [1.0_f32, 2.0, 3.0];
+        let src = [4.0_f32, -2.0, 0.5];
+        sigmoid_gate_axpy(&mut dst, &src, &[1.0, -1.0], &[0.5, 0.5]).unwrap(); // dot=0 -> sigmoid=0.5
+        assert!((dst[0] - 3.0).abs() < 1e-6);
+        assert!((dst[1] - 1.0).abs() < 1e-6);
+        assert!((dst[2] - 3.25).abs() < 1e-6);
+    }
+
+    #[test]
+    fn mla_absorbed_decode_matches_decompressed_oracle() {
+        let num_heads = 3;
+        let d_nope = 6;
+        let d_rope = 4;
+        let d_v = 5;
+        let kv_rank = 12;
+        let seq_len = 9;
+        let scale = 1.0_f32 / ((d_nope + d_rope) as f32).sqrt();
+
+        let q: Vec<f32> = (0..(num_heads * (d_nope + d_rope)))
+            .map(|i| ((i as f32) * 0.13).sin() * 0.4)
+            .collect();
+        let ckv: Vec<f32> = (0..(seq_len * kv_rank))
+            .map(|i| ((i as f32) * 0.07).cos() * 0.3)
+            .collect();
+        let kpe: Vec<f32> = (0..(seq_len * d_rope))
+            .map(|i| ((i as f32) * 0.19).sin() * 0.25)
+            .collect();
+        let w_kvb_f32: Vec<f32> = (0..(num_heads * (d_nope + d_v) * kv_rank))
+            .map(|i| ((i as f32) * 0.031).sin() * 0.2)
+            .collect();
+        let w_kvb_bytes: Vec<u8> = w_kvb_f32.iter().flat_map(|v| v.to_le_bytes()).collect();
+
+        // Naive decompressed oracle
+        let mut ref_out = vec![0.0_f32; num_heads * d_v];
+        mla_attention_decompressed_ref(
+            &mut ref_out,
+            &q,
+            &ckv,
+            &kpe,
+            &w_kvb_f32,
+            seq_len,
+            num_heads,
+            d_nope,
+            d_rope,
+            d_v,
+            kv_rank,
+            scale,
+        )
+        .unwrap();
+
+        // Absorbed MLA path: q_abs = W_uk^T q_nope -> mla_attention_decode -> W_uv @ o_latent
+        let mut q_abs = vec![0.0_f32; num_heads * kv_rank];
+        mla_q_absorb(
+            &mut q_abs,
+            &q,
+            &w_kvb_bytes,
+            GgmlType::F32,
+            num_heads,
+            d_nope,
+            d_rope,
+            d_v,
+            kv_rank,
+        )
+        .unwrap();
+        let mut o_latent = vec![0.0_f32; num_heads * kv_rank];
+        mla_attention_decode(
+            &mut o_latent,
+            &q_abs,
+            &q,
+            &ckv,
+            &kpe,
+            seq_len,
+            num_heads,
+            d_nope,
+            d_rope,
+            kv_rank,
+            scale,
+        )
+        .unwrap();
+
+        let mut absorbed_out = vec![0.0_f32; num_heads * d_v];
+        let row_stride = kv_rank * 4;
+        for h in 0..num_heads {
+            let v_row_start = h * (d_nope + d_v) + d_nope;
+            let w_uv = &w_kvb_bytes[v_row_start * row_stride..(v_row_start + d_v) * row_stride];
+            matvec_quant(
+                &mut absorbed_out[h * d_v..(h + 1) * d_v],
+                w_uv,
+                GgmlType::F32,
+                d_v,
+                kv_rank,
+                &o_latent[h * kv_rank..(h + 1) * kv_rank],
+                1,
+            )
+            .unwrap();
+        }
+
+        for (a, b) in absorbed_out.iter().zip(ref_out.iter()) {
+            assert!(
+                (a - b).abs() < 1e-5,
+                "MLA absorbed vs decompressed mismatch: {a} vs {b}"
+            );
+        }
     }
 }

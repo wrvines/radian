@@ -1,0 +1,92 @@
+#version 450
+
+// Radian Vulkan Compute Shader: Strict Tier 1-3 Dynamic-Length Online-Softmax GQA Decode.
+// Compatible with Wave32 (RDNA 1-4) and Wave64 (Vega/Polaris); zero optional extensions.
+// Reads seq_len from step_params[1]. Supports head_dim <= 256. Launch: grid=(num_q_heads, 1, 1).
+
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform PushConstants {
+    uint num_q_heads;
+    uint num_kv_heads;
+    uint head_dim;
+} pc;
+
+layout(std430, binding = 0) writeonly buffer Out { float out_y[]; };
+layout(std430, binding = 1) readonly buffer Queries { float q[]; };
+layout(std430, binding = 2) readonly buffer KCache { float k_cache[]; };
+layout(std430, binding = 3) readonly buffer VCache { float v_cache[]; };
+layout(std430, binding = 4) readonly buffer StepParams { int step_params[]; };
+
+shared float s_q[256];
+shared float s_out[256];
+shared float s_reduce[256];
+shared float s_alpha;
+shared float s_p;
+shared float s_inv_l;
+
+void main() {
+    uint qh = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+    uint wg = gl_WorkGroupSize.x;
+    uint seq_len = uint(step_params[1]);
+    uint group_size = pc.num_q_heads / pc.num_kv_heads;
+    uint kvh = qh / group_size;
+    uint kv_stride = pc.num_kv_heads * pc.head_dim;
+    float scale = inversesqrt(float(pc.head_dim));
+
+    for (uint d = tid; d < pc.head_dim; d += wg) {
+        s_q[d] = q[qh * pc.head_dim + d];
+        s_out[d] = 0.0;
+    }
+    barrier();
+
+    float m_cur = -1.0e30;
+    float l_cur = 0.0;
+
+    for (uint t = 0u; t < seq_len; ++t) {
+        uint kv_off = t * kv_stride + kvh * pc.head_dim;
+        float partial = 0.0;
+        for (uint d = tid; d < pc.head_dim; d += wg) {
+            partial += s_q[d] * k_cache[kv_off + d];
+        }
+        s_reduce[tid] = partial;
+        barrier();
+
+        for (uint stride = wg >> 1; stride > 0u; stride >>= 1) {
+            if (tid < stride) {
+                s_reduce[tid] += s_reduce[tid + stride];
+            }
+            barrier();
+        }
+
+        if (tid == 0u) {
+            float dot = s_reduce[0] * scale;
+            float m_new = max(m_cur, dot);
+            float alpha = (l_cur > 0.0) ? exp(m_cur - m_new) : 0.0;
+            float p = exp(dot - m_new);
+            l_cur = l_cur * alpha + p;
+            m_cur = m_new;
+            s_alpha = alpha;
+            s_p = p;
+        }
+        barrier();
+
+        float alpha = s_alpha;
+        float p = s_p;
+        for (uint d = tid; d < pc.head_dim; d += wg) {
+            s_out[d] = s_out[d] * alpha + p * v_cache[kv_off + d];
+        }
+        barrier();
+    }
+
+    if (tid == 0u) {
+        s_inv_l = (l_cur > 0.0) ? (1.0 / l_cur) : 0.0;
+    }
+    barrier();
+
+    float inv_l = s_inv_l;
+    for (uint d = tid; d < pc.head_dim; d += wg) {
+        out_y[qh * pc.head_dim + d] = s_out[d] * inv_l;
+    }
+}

@@ -558,6 +558,46 @@ impl GgufFile {
             0
         };
 
+        let q_lora_rank = if has_mla {
+            self.arch_usize(arch, "attention.q_lora_rank")
+                .or_else(|| {
+                    self.tensor("blk.0.attn_q_a.weight")
+                        .and_then(|t| t.dims.get(1).copied())
+                        .and_then(|v| usize::try_from(v).ok())
+                })
+                .unwrap_or(0)
+        } else {
+            0
+        };
+
+        let qk_rope_head_dim = if has_mla {
+            self.arch_usize(arch, "rope.dimension_count").unwrap_or(0)
+        } else {
+            0
+        };
+
+        let kv_lora_rank = if has_mla {
+            self.arch_usize(arch, "attention.kv_lora_rank")
+                .or_else(|| {
+                    self.tensor("blk.0.attn_kv_a_norm.weight")
+                        .and_then(|t| t.dims.first().copied())
+                        .and_then(|v| usize::try_from(v).ok())
+                })
+                .or_else(|| {
+                    self.tensor("blk.0.attn_kv_a_mqa.weight")
+                        .and_then(|t| t.dims.get(1).copied())
+                        .and_then(|v| usize::try_from(v).ok())
+                        .map(|rows| rows.saturating_sub(qk_rope_head_dim))
+                })
+                .unwrap_or(0)
+        } else {
+            0
+        };
+
+        let v_head_dim = self
+            .arch_usize(arch, "attention.value_length")
+            .unwrap_or(head_dim);
+
         let family = if has_deltanet {
             ModelFamily::HybridDeltaNetMoe
         } else if has_mla || arch.starts_with("deepseek") {
@@ -587,6 +627,10 @@ impl GgufFile {
             mtp_heads,
             deltanet_head_dim,
             deltanet_conv_kernel,
+            q_lora_rank,
+            kv_lora_rank,
+            qk_rope_head_dim,
+            v_head_dim,
         };
         cfg.validate()?;
         Ok(cfg)
@@ -688,7 +732,7 @@ impl GgufFile {
 
             let kind = if has_ssm {
                 LayerKind::GatedDeltaNet
-            } else if has_mla || (is_mla_arch && has_attn) {
+            } else if has_mla {
                 LayerKind::MlaAttention
             } else if has_qsa {
                 LayerKind::SparseAttention
