@@ -512,6 +512,52 @@ impl HipHybridModel {
         token_id: u32,
         pos: usize,
     ) -> Result<&'a [f32]> {
+        self.enqueue_layers(state, token_id, pos)?;
+        let cfg = &self.config;
+        self.ctx.rmsnorm(
+            &state.xb,
+            &state.x,
+            &self.output_norm,
+            cfg.hidden_size,
+            cfg.rms_norm_eps,
+        )?;
+        let head = self
+            .output_head
+            .as_ref()
+            .or(self.token_embd_gpu.as_ref())
+            .ok_or_else(|| RadianError::InvalidConfig("missing GPU output head".into()))?;
+        let head_dot4 = self.use_dot4 && head.supports_dot4();
+        if head_dot4 {
+            self.ctx
+                .quantize_q8_1(&state.x_q8, &state.xb, cfg.hidden_size)?;
+        }
+        gemv_maybe_dot4(
+            &self.ctx,
+            &state.logits_gpu,
+            head,
+            &state.xb,
+            &state.x_q8,
+            head_dot4,
+        )?;
+
+        self.ctx.sync()?;
+        state.logits_gpu.download_f32(&mut state.logits_host)?;
+        Ok(&state.logits_host)
+    }
+
+    /// Advance the model state for an intermediate prompt token, leaving logits unchanged.
+    pub fn prefill_token(
+        &self,
+        state: &mut HipHybridState,
+        token_id: u32,
+        pos: usize,
+    ) -> Result<()> {
+        self.enqueue_layers(state, token_id, pos)?;
+        // Finish all work before the next token reuses the host upload buffers.
+        self.ctx.sync()
+    }
+
+    fn enqueue_layers(&self, state: &mut HipHybridState, token_id: u32, pos: usize) -> Result<()> {
         if pos >= state.max_seq_len {
             return Err(RadianError::InvalidShape(format!(
                 "position {pos} exceeds GPU HybridState max_seq_len {}",
@@ -1025,36 +1071,7 @@ impl HipHybridModel {
         if pos + 1 > state.seq_len {
             state.seq_len = pos + 1;
         }
-
-        self.ctx.rmsnorm(
-            &state.xb,
-            &state.x,
-            &self.output_norm,
-            cfg.hidden_size,
-            cfg.rms_norm_eps,
-        )?;
-        let head = self
-            .output_head
-            .as_ref()
-            .or(self.token_embd_gpu.as_ref())
-            .ok_or_else(|| RadianError::InvalidConfig("missing GPU output head".into()))?;
-        let head_dot4 = self.use_dot4 && head.supports_dot4();
-        if head_dot4 {
-            self.ctx
-                .quantize_q8_1(&state.x_q8, &state.xb, cfg.hidden_size)?;
-        }
-        gemv_maybe_dot4(
-            &self.ctx,
-            &state.logits_gpu,
-            head,
-            &state.xb,
-            &state.x_q8,
-            head_dot4,
-        )?;
-
-        self.ctx.sync()?;
-        state.logits_gpu.download_f32(&mut state.logits_host)?;
-        Ok(&state.logits_host)
+        Ok(())
     }
 }
 

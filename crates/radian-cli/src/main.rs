@@ -300,6 +300,37 @@ impl Runner {
         }
     }
 
+    /// Only the last prompt token needs to predict the first generated token.
+    fn prefill_token(
+        &mut self,
+        token_id: u32,
+        pos: usize,
+        prompt_len: usize,
+    ) -> radian_core::Result<Option<&[f32]>> {
+        if pos + 1 == prompt_len {
+            return self.forward_token(token_id, pos).map(Some);
+        }
+        match self {
+            Self::HipDense {
+                model,
+                state,
+                use_graph,
+            } => model.prefill_token(state, token_id, pos, *use_graph)?,
+            Self::CpuDense {
+                model,
+                state,
+                threads,
+            } => model.prefill_token(state, token_id, pos, *threads)?,
+            Self::HipHybrid { model, state } => model.prefill_token(state, token_id, pos)?,
+            Self::CpuHybrid {
+                model,
+                state,
+                threads,
+            } => model.prefill_token(state, token_id, pos, *threads)?,
+        }
+        Ok(None)
+    }
+
     fn forward_token(&mut self, token_id: u32, pos: usize) -> radian_core::Result<&[f32]> {
         match self {
             Self::HipDense {
@@ -830,12 +861,9 @@ fn run_infer(args: &[String]) -> ExitCode {
     let pp_start = Instant::now();
     let mut next_token = 0_u32;
     for (pos, &tok) in prompt_tokens.iter().enumerate() {
-        match runner.forward_token(tok, pos) {
-            Ok(logits) => {
-                if pos + 1 == prompt_tokens.len() {
-                    next_token = sampler.sample(logits);
-                }
-            }
+        match runner.prefill_token(tok, pos, prompt_tokens.len()) {
+            Ok(Some(logits)) => next_token = sampler.sample(logits),
+            Ok(None) => {}
             Err(err) => {
                 eprintln!("\nradian run: prefill failed at pos {pos}: {err}");
                 return ExitCode::FAILURE;
@@ -1011,8 +1039,9 @@ fn run_bench(args: &[String]) -> ExitCode {
     let mut next_tok = 1_u32;
     for pos in 0..pp_tokens {
         let tok = ((pos % vocab_size) as u32).max(1);
-        match runner.forward_token(tok, pos) {
-            Ok(logits) => next_tok = sampler.sample(logits),
+        match runner.prefill_token(tok, pos, pp_tokens) {
+            Ok(Some(logits)) => next_tok = sampler.sample(logits),
+            Ok(None) => {}
             Err(err) => {
                 eprintln!("radian bench: pp failed: {err}");
                 return ExitCode::FAILURE;

@@ -50,6 +50,12 @@ pub struct HipDenseModel {
     vram_weight_bytes: usize,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TokenOutput {
+    StateOnly,
+    Logits,
+}
+
 /// GPU-resident KV cache, activation scratch buffers, and optional captured HIP Graph.
 pub struct HipDenseState {
     pub max_seq_len: usize,
@@ -70,6 +76,7 @@ pub struct HipDenseState {
     step_params: HipBuffer,
     logits_gpu: HipBuffer,
     captured_graph: Option<HipGraphHandle>,
+    prefill_graph: Option<HipGraphHandle>,
     embed_host_tmp: Vec<f32>,
     logits_host: Vec<f32>,
 }
@@ -116,6 +123,7 @@ impl HipDenseState {
             step_params,
             logits_gpu: ctx.alloc_f32(cfg.vocab_size)?,
             captured_graph: None,
+            prefill_graph: None,
             embed_host_tmp: vec![0.0_f32; cfg.hidden_size],
             logits_host: vec![0.0_f32; cfg.vocab_size],
         })
@@ -126,11 +134,12 @@ impl HipDenseState {
     }
 
     pub fn has_captured_graph(&self) -> bool {
-        self.captured_graph.is_some()
+        self.captured_graph.is_some() || self.prefill_graph.is_some()
     }
 
     pub fn invalidate_graph(&mut self) {
         self.captured_graph = None;
+        self.prefill_graph = None;
     }
 }
 
@@ -230,7 +239,8 @@ impl HipDenseModel {
         token_id: u32,
         pos: usize,
     ) -> Result<&'a [f32]> {
-        self.forward_token_impl(state, token_id, pos, false)
+        self.forward_token_impl(state, token_id, pos, false, TokenOutput::Logits)?;
+        Ok(state.logits())
     }
 
     /// Execute one token on GPU using HIP Graph capture + replay when supported by ROCm.
@@ -243,16 +253,29 @@ impl HipDenseModel {
         token_id: u32,
         pos: usize,
     ) -> Result<&'a [f32]> {
-        self.forward_token_impl(state, token_id, pos, self.ctx.supports_graph_capture())
+        self.forward_token_impl(state, token_id, pos, true, TokenOutput::Logits)?;
+        Ok(state.logits())
     }
 
-    fn forward_token_impl<'a>(
+    /// Advance the KV cache without projecting or downloading vocabulary logits.
+    pub fn prefill_token(
         &self,
-        state: &'a mut HipDenseState,
+        state: &mut HipDenseState,
         token_id: u32,
         pos: usize,
         use_graph: bool,
-    ) -> Result<&'a [f32]> {
+    ) -> Result<()> {
+        self.forward_token_impl(state, token_id, pos, use_graph, TokenOutput::StateOnly)
+    }
+
+    fn forward_token_impl(
+        &self,
+        state: &mut HipDenseState,
+        token_id: u32,
+        pos: usize,
+        use_graph: bool,
+        output: TokenOutput,
+    ) -> Result<()> {
         if pos >= state.max_seq_len {
             return Err(RadianError::InvalidShape(format!(
                 "position {pos} exceeds GPU state max_seq_len {}",
@@ -271,27 +294,37 @@ impl HipDenseModel {
         self.ctx.upload_f32_async(&state.x, &state.embed_host_tmp)?;
         self.ctx.upload_i32_async(&state.step_params, &step_vals)?;
 
-        if use_graph {
-            if state.captured_graph.is_none() {
+        if use_graph && self.ctx.supports_graph_capture() {
+            // A graph captured without the output head cannot produce decode logits.
+            let cached = match output {
+                TokenOutput::StateOnly => &state.prefill_graph,
+                TokenOutput::Logits => &state.captured_graph,
+            };
+            if let Some(graph) = cached {
+                self.ctx.launch_graph(graph)?;
+            } else {
                 let graph = self
                     .ctx
-                    .capture_graph(|| self.enqueue_forward_kernels(state))?;
-                state.captured_graph = Some(graph);
-            }
-            if let Some(graph) = &state.captured_graph {
-                self.ctx.launch_graph(graph)?;
+                    .capture_graph(|| self.enqueue_forward_kernels(state, output))?;
+                self.ctx.launch_graph(&graph)?;
+                match output {
+                    TokenOutput::StateOnly => state.prefill_graph = Some(graph),
+                    TokenOutput::Logits => state.captured_graph = Some(graph),
+                }
             }
         } else {
-            self.enqueue_forward_kernels(state)?;
+            self.enqueue_forward_kernels(state, output)?;
         }
 
         self.ctx.sync()?;
-        state.logits_gpu.download_f32(&mut state.logits_host)?;
-        Ok(&state.logits_host)
+        if output == TokenOutput::Logits {
+            state.logits_gpu.download_f32(&mut state.logits_host)?;
+        }
+        Ok(())
     }
 
-    /// Enqueue all device kernels for one token using dynamic `[pos, seq_len]` in `state.step_params`.
-    fn enqueue_forward_kernels(&self, state: &HipDenseState) -> Result<()> {
+    /// Enqueue device kernels using dynamic `[pos, seq_len]` in `state.step_params`.
+    fn enqueue_forward_kernels(&self, state: &HipDenseState, output: TokenOutput) -> Result<()> {
         let cfg = &self.config;
         let kv_dim = cfg.num_kv_heads * cfg.head_dim;
         let q_dim = cfg.num_attention_heads * cfg.head_dim;
@@ -470,6 +503,10 @@ impl HipDenseModel {
             )?;
             self.ctx
                 .add_inplace(&state.x, &state.proj_out, cfg.hidden_size)?;
+        }
+
+        if output == TokenOutput::StateOnly {
+            return Ok(());
         }
 
         self.ctx.rmsnorm(

@@ -158,6 +158,22 @@ impl DenseModel {
         pos: usize,
         num_threads: usize,
     ) -> Result<&'a [f32]> {
+        self.prefill_token(state, token_id, pos, num_threads)?;
+        let cfg = &self.config;
+        rmsnorm(&mut state.xb, &state.x, &self.output_norm, cfg.rms_norm_eps)?;
+        let head = self.output_head.as_ref().unwrap_or(&self.token_embd);
+        run_matvec(&mut state.logits, head, &state.xb, num_threads)?;
+        Ok(&state.logits)
+    }
+
+    /// Advance the model state for an intermediate prompt token, leaving logits unchanged.
+    pub fn prefill_token(
+        &self,
+        state: &mut DenseState,
+        token_id: u32,
+        pos: usize,
+        num_threads: usize,
+    ) -> Result<()> {
         if pos >= state.max_seq_len {
             return Err(RadianError::InvalidShape(format!(
                 "position {pos} exceeds state max_seq_len {}",
@@ -254,11 +270,7 @@ impl DenseModel {
             run_matvec(&mut state.proj_out, &layer.w_down, &state.gate, num_threads)?;
             add_inplace(&mut state.x, &state.proj_out)?;
         }
-
-        rmsnorm(&mut state.xb, &state.x, &self.output_norm, cfg.rms_norm_eps)?;
-        let head = self.output_head.as_ref().unwrap_or(&self.token_embd);
-        run_matvec(&mut state.logits, head, &state.xb, num_threads)?;
-        Ok(&state.logits)
+        Ok(())
     }
 
     /// Total in-memory weight footprint in bytes.
@@ -398,8 +410,7 @@ mod tests {
         }
     }
 
-    #[test]
-    fn runs_end_to_end_dense_prefill_and_decode() {
+    fn synth_dense_model() -> DenseModel {
         let cfg = ModelConfig {
             family: ModelFamily::Dense,
             vocab_size: 16,
@@ -438,17 +449,49 @@ mod tests {
             w_down: f32_matrix(8, 16, 0.05),
         };
 
-        let model = DenseModel {
-            config: cfg.clone(),
+        DenseModel {
+            config: cfg,
             arch_name: "qwen3".to_string(),
             neox_rope: true,
             token_embd: f32_matrix(16, 8, 0.1),
             layers: vec![make_layer(), make_layer()],
             output_norm: vec![1.0; 8],
             output_head: None,
-        };
+        }
+    }
 
-        let mut state = DenseState::new(&cfg, 32);
+    #[test]
+    fn state_only_prefill_matches_dense_forward() {
+        let mut model = synth_dense_model();
+        // Exercise a separate output projection as well as tied embeddings.
+        for head in [None, Some(f32_matrix(16, 8, 0.2))] {
+            model.output_head = head;
+            let mut reference = DenseState::new(&model.config, 4);
+            let mut state = DenseState::new(&model.config, 4);
+            state.logits.fill(-42.0);
+            for (pos, token) in [1, 4].into_iter().enumerate() {
+                model.forward_token(&mut reference, token, pos, 1).unwrap();
+                model.prefill_token(&mut state, token, pos, 1).unwrap();
+                assert_eq!(state.logits(), &[-42.0; 16]);
+            }
+            assert_eq!(state.k_caches, reference.k_caches);
+            assert_eq!(state.v_caches, reference.v_caches);
+            for (pos, token) in [(2, 7), (3, 3)] {
+                let expected = model.forward_token(&mut reference, token, pos, 1).unwrap();
+                assert_eq!(
+                    model.forward_token(&mut state, token, pos, 1).unwrap(),
+                    expected
+                );
+            }
+            assert!(model.prefill_token(&mut state, 1, 4, 1).is_err());
+        }
+    }
+
+    #[test]
+    fn runs_end_to_end_dense_prefill_and_decode() {
+        let model = synth_dense_model();
+        let cfg = &model.config;
+        let mut state = DenseState::new(cfg, 32);
         let mut sampler = Sampler::new(SamplingConfig::default());
 
         // Prefill 3 prompt tokens, then decode 4 tokens.
