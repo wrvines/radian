@@ -6,12 +6,12 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 use radian_backend_vulkan::compile_and_verify_shaders;
-use radian_core::ModelFamily;
+use radian_core::{BackendKind, ModelFamily, RadianError};
 use radian_formats::{BpeTokenizer, GgufFile};
 use radian_hal::probe::{format_bytes, probe_system, probe_to_json};
 use radian_models::{
     DenseModel, DenseState, HipDenseModel, HipDenseState, HipHybridModel, HipHybridState,
-    HybridModel, HybridState, Sampler, SamplingConfig,
+    HybridModel, HybridState, Sampler, SamplingConfig, VulkanDenseModel, VulkanDenseState,
 };
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -20,6 +20,7 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 enum CliBackend {
     Auto,
     Hip,
+    Vulkan,
     Cpu,
 }
 
@@ -28,6 +29,7 @@ impl CliBackend {
         match raw.to_ascii_lowercase().as_str() {
             "auto" => Some(Self::Auto),
             "hip" | "rocm" | "gpu" => Some(Self::Hip),
+            "vulkan" | "vk" => Some(Self::Vulkan),
             "cpu" => Some(Self::Cpu),
             _ => None,
         }
@@ -50,6 +52,11 @@ enum Runner {
         state: Box<HipDenseState>,
         use_graph: bool,
     },
+    VulkanDense {
+        model: Box<VulkanDenseModel>,
+        state: Box<VulkanDenseState>,
+        use_graph: bool,
+    },
     CpuDense {
         model: Box<DenseModel>,
         state: Box<DenseState>,
@@ -58,6 +65,7 @@ enum Runner {
     HipHybrid {
         model: Box<HipHybridModel>,
         state: Box<HipHybridState>,
+        use_graph: bool,
     },
     CpuHybrid {
         model: Box<HybridModel>,
@@ -156,9 +164,17 @@ impl Runner {
                     desc,
                 ))
             }
+            CliBackend::Vulkan => Self::init_vulkan_dense(dense, opts, effective_ctx),
             CliBackend::Auto => {
                 let probe = probe_system();
-                if probe.hip_runtime_found && !probe.devices.is_empty() {
+                let prefers_vulkan = probe
+                    .devices
+                    .iter()
+                    .find(|d| d.index == opts.device_id)
+                    .or_else(|| probe.devices.first())
+                    .is_some_and(|d| d.recommended_backend == BackendKind::Vulkan);
+                let mut hip_err: Option<String> = None;
+                if probe.hip_runtime_found && !probe.devices.is_empty() && !prefers_vulkan {
                     match HipDenseModel::from_dense(dense.clone(), opts.device_id) {
                         Ok(mut gpu_model) => {
                             gpu_model.use_dot4 = opts.use_dot4;
@@ -185,9 +201,32 @@ impl Runner {
                             ));
                         }
                         Err(err) => {
-                            eprintln!("note: HIP auto-select fell back to CPU ({err})");
+                            hip_err = Some(err.to_string());
                         }
                     }
+                }
+                // Only auto-select Vulkan when a physical AMD GPU is detected so CPU-only hosts
+                // with Lavapipe do not silently pick software Vulkan over native multi-threaded CPU.
+                if probe.vulkan_loader_found && !probe.devices.is_empty() {
+                    match Self::init_vulkan_dense(dense.clone(), opts, effective_ctx) {
+                        Ok(res) => {
+                            if let Some(err) = hip_err {
+                                eprintln!("note: HIP auto-select fell back to Vulkan ({err})");
+                            }
+                            return Ok(res);
+                        }
+                        Err(err) => {
+                            if let Some(h_err) = hip_err {
+                                eprintln!(
+                                    "note: HIP ({h_err}) and Vulkan ({err}) auto-select fell back to CPU"
+                                );
+                            } else {
+                                eprintln!("note: Vulkan auto-select fell back to CPU ({err})");
+                            }
+                        }
+                    }
+                } else if let Some(err) = hip_err {
+                    eprintln!("note: HIP auto-select fell back to CPU ({err})");
                 }
                 let desc = format!(
                     "CPU backend ({} threads, ctx={effective_ctx})",
@@ -204,6 +243,37 @@ impl Runner {
                 ))
             }
         }
+    }
+
+    fn init_vulkan_dense(
+        dense: DenseModel,
+        opts: RunnerOptions,
+        effective_ctx: usize,
+    ) -> Result<(Self, String), String> {
+        let cfg = dense.config.clone();
+        let vk_model = VulkanDenseModel::from_dense(dense, opts.device_id)
+            .map_err(|e| format!("Vulkan init failed on device {}: {e}", opts.device_id))?;
+        let vk_state = VulkanDenseState::new(&vk_model.ctx, &cfg, effective_ctx)
+            .map_err(|e| format!("Vulkan KV cache alloc failed: {e}"))?;
+        let info = vk_model.ctx.device_info();
+        let spec = vk_model.ctx.specialization();
+        let desc = format!(
+            "Vulkan [{}] {} ({}, Wave{}, {} weights, graph={}, ctx={effective_ctx})",
+            info.index,
+            info.name,
+            info.device_type_label(),
+            spec.subgroup_size,
+            format_bytes(vk_model.weight_bytes() as u64),
+            yes_no(opts.use_graph),
+        );
+        Ok((
+            Self::VulkanDense {
+                model: Box::new(vk_model),
+                state: Box::new(vk_state),
+                use_graph: opts.use_graph,
+            },
+            desc,
+        ))
     }
 
     fn build_hybrid(
@@ -229,26 +299,32 @@ impl Runner {
                     desc,
                 ))
             }
+            CliBackend::Vulkan => Err(format!(
+                "Vulkan backend currently supports Dense models only (got {family:?}); use --backend hip or --backend cpu"
+            )),
             CliBackend::Hip => {
                 let mut gpu_model =
                     HipHybridModel::from_hybrid(hybrid, opts.device_id).map_err(|e| {
                         format!("HIP Hybrid init failed on device {}: {e}", opts.device_id)
                     })?;
                 gpu_model.use_dot4 = opts.use_dot4;
+                let graph_active = opts.use_graph && gpu_model.ctx.supports_graph_capture();
                 let gpu_state = HipHybridState::new(&gpu_model, effective_ctx)
                     .map_err(|e| format!("HIP HybridState alloc failed: {e}"))?;
                 let desc = format!(
-                    "HIP GPU [{}] {} ({}, {family:?}, {} VRAM weights, dot4={}, ctx={effective_ctx})",
+                    "HIP GPU [{}] {} ({}, {family:?}, {} VRAM weights, dot4={}, graph={}, ctx={effective_ctx})",
                     gpu_model.ctx.device_id(),
                     gpu_model.ctx.device_name(),
                     gpu_model.ctx.gfx_target(),
                     format_bytes(gpu_model.vram_weight_bytes() as u64),
                     yes_no(opts.use_dot4),
+                    yes_no(graph_active),
                 );
                 Ok((
                     Self::HipHybrid {
                         model: Box::new(gpu_model),
                         state: Box::new(gpu_state),
+                        use_graph: graph_active,
                     },
                     desc,
                 ))
@@ -259,20 +335,24 @@ impl Runner {
                     match HipHybridModel::from_hybrid(hybrid.clone(), opts.device_id) {
                         Ok(mut gpu_model) => {
                             gpu_model.use_dot4 = opts.use_dot4;
+                            let graph_active =
+                                opts.use_graph && gpu_model.ctx.supports_graph_capture();
                             let gpu_state = HipHybridState::new(&gpu_model, effective_ctx)
                                 .map_err(|e| format!("HIP HybridState alloc failed: {e}"))?;
                             let desc = format!(
-                                "HIP GPU [{}] {} ({}, {family:?}, {} VRAM weights, dot4={}, ctx={effective_ctx})",
+                                "HIP GPU [{}] {} ({}, {family:?}, {} VRAM weights, dot4={}, graph={}, ctx={effective_ctx})",
                                 gpu_model.ctx.device_id(),
                                 gpu_model.ctx.device_name(),
                                 gpu_model.ctx.gfx_target(),
                                 format_bytes(gpu_model.vram_weight_bytes() as u64),
                                 yes_no(opts.use_dot4),
+                                yes_no(graph_active),
                             );
                             return Ok((
                                 Self::HipHybrid {
                                     model: Box::new(gpu_model),
                                     state: Box::new(gpu_state),
+                                    use_graph: graph_active,
                                 },
                                 desc,
                             ));
@@ -313,12 +393,33 @@ impl Runner {
                     model.forward_token(state, token_id, pos)
                 }
             }
+            Self::VulkanDense {
+                model,
+                state,
+                use_graph,
+            } => {
+                if *use_graph {
+                    model.forward_token_graphed(state, token_id, pos)
+                } else {
+                    model.forward_token(state, token_id, pos)
+                }
+            }
             Self::CpuDense {
                 model,
                 state,
                 threads,
             } => model.forward_token(state, token_id, pos, *threads),
-            Self::HipHybrid { model, state } => model.forward_token(state, token_id, pos),
+            Self::HipHybrid {
+                model,
+                state,
+                use_graph,
+            } => {
+                if *use_graph {
+                    model.forward_token_graphed(state, token_id, pos)
+                } else {
+                    model.forward_token(state, token_id, pos)
+                }
+            }
             Self::CpuHybrid {
                 model,
                 state,
@@ -327,9 +428,64 @@ impl Runner {
         }
     }
 
+    fn prefill_tokens(&mut self, tokens: &[u32], start_pos: usize) -> radian_core::Result<&[f32]> {
+        if tokens.is_empty() {
+            return Err(RadianError::InvalidShape(
+                "prefill_tokens requires at least one token".into(),
+            ));
+        }
+        match self {
+            Self::HipDense {
+                model,
+                state,
+                use_graph,
+            } => model.prefill_tokens(state, tokens, start_pos, *use_graph),
+            Self::HipHybrid {
+                model,
+                state,
+                use_graph,
+            } => model.prefill_tokens(state, tokens, start_pos, *use_graph),
+            Self::VulkanDense {
+                model,
+                state,
+                use_graph,
+            } => {
+                for (offset, &tok) in tokens.iter().enumerate() {
+                    if *use_graph {
+                        model.forward_token_graphed(state, tok, start_pos + offset)?;
+                    } else {
+                        model.forward_token(state, tok, start_pos + offset)?;
+                    }
+                }
+                Ok(state.logits())
+            }
+            Self::CpuDense {
+                model,
+                state,
+                threads,
+            } => {
+                for (offset, &tok) in tokens.iter().enumerate() {
+                    model.forward_token(state, tok, start_pos + offset, *threads)?;
+                }
+                Ok(state.logits())
+            }
+            Self::CpuHybrid {
+                model,
+                state,
+                threads,
+            } => {
+                for (offset, &tok) in tokens.iter().enumerate() {
+                    model.forward_token(state, tok, start_pos + offset, *threads)?;
+                }
+                Ok(state.logits())
+            }
+        }
+    }
+
     fn weight_bytes(&self) -> usize {
         match self {
             Self::HipDense { model, .. } => model.vram_weight_bytes(),
+            Self::VulkanDense { model, .. } => model.weight_bytes(),
             Self::CpuDense { model, .. } => model.weight_bytes(),
             Self::HipHybrid { model, .. } => model.vram_weight_bytes(),
             Self::CpuHybrid { model, .. } => model.weight_bytes(),
@@ -450,27 +606,61 @@ fn run_probe(as_json: bool) {
 
 fn run_parity_cmd(args: &[String]) -> ExitCode {
     let mut device_id: usize = 0;
+    let mut backend = "hip";
     let mut i = 0;
     while i < args.len() {
-        if args[i] == "--device" || args[i] == "-d" {
-            if let Some(val) = args.get(i + 1).and_then(|s| s.parse().ok()) {
-                device_id = val;
-                i += 2;
-                continue;
+        match args[i].as_str() {
+            "--device" | "-d" => {
+                if let Some(val) = args.get(i + 1).and_then(|s| s.parse().ok()) {
+                    device_id = val;
+                    i += 2;
+                    continue;
+                }
             }
+            "--backend" | "-b" => {
+                if let Some(raw) = args.get(i + 1) {
+                    match raw.to_ascii_lowercase().as_str() {
+                        "hip" | "rocm" => backend = "hip",
+                        "vulkan" | "vk" => backend = "vulkan",
+                        other => {
+                            eprintln!(
+                                "radian parity: unsupported backend '{other}' (expected 'hip' or 'vulkan')"
+                            );
+                            return ExitCode::from(2);
+                        }
+                    }
+                    i += 2;
+                    continue;
+                }
+            }
+            _ => {}
         }
         i += 1;
     }
 
-    println!("Radian GPU vs. CPU Oracle Parity Suite (device {device_id})");
-    match parity::run_hip_parity(device_id) {
-        Ok((dev_name, gfx, checks)) => {
-            println!("Target: [{device_id}] {dev_name} ({gfx})\n");
+    let (suite_label, unit_label, result) = if backend == "vulkan" {
+        (
+            "Vulkan",
+            "Vulkan checks",
+            parity::run_vulkan_parity(device_id),
+        )
+    } else {
+        (
+            "HIP",
+            "HIP Wave32 kernels",
+            parity::run_hip_parity(device_id),
+        )
+    };
+
+    println!("Radian {suite_label} vs. CPU Oracle Parity Suite (device {device_id})");
+    match result {
+        Ok((dev_name, target_desc, checks)) => {
+            println!("Target: [{device_id}] {dev_name} ({target_desc})\n");
             let mut all_ok = true;
             for chk in &checks {
                 let status = if chk.passed { "PASS" } else { "FAIL" };
                 println!(
-                    "  [{status}] {:<20} max_abs_err={:.6e}  cosine_sim={:.7}",
+                    "  [{status}] {:<24} max_abs_err={:.6e}  cosine_sim={:.7}",
                     chk.name, chk.max_abs_err, chk.cosine_sim
                 );
                 if !chk.passed {
@@ -478,10 +668,10 @@ fn run_parity_cmd(args: &[String]) -> ExitCode {
                 }
             }
             if all_ok {
-                println!("\nAll {} HIP Wave32 kernels passed parity!", checks.len());
+                println!("\nAll {} {unit_label} passed parity!", checks.len());
                 ExitCode::SUCCESS
             } else {
-                eprintln!("\nOne or more HIP kernels failed parity!");
+                eprintln!("\nOne or more {unit_label} failed parity!");
                 ExitCode::FAILURE
             }
         }
@@ -568,12 +758,35 @@ fn run_inspect(args: &[String]) -> ExitCode {
     match gguf.extract_model_config() {
         Ok(cfg) => {
             println!("Family       : {:?}", cfg.family);
-            println!(
-                "Layers       : {} total ({} GatedDeltaNet, {} KV Attention)",
-                cfg.num_layers,
-                cfg.num_deltanet_layers(),
-                cfg.num_kv_attention_layers()
-            );
+            let mla_layers = cfg.num_mla_layers();
+            if mla_layers > 0 {
+                let std_attn = cfg.num_kv_attention_layers().saturating_sub(mla_layers);
+                println!(
+                    "Layers       : {} total ({} GatedDeltaNet, {} KV Attention, {} MLA)",
+                    cfg.num_layers,
+                    cfg.num_deltanet_layers(),
+                    std_attn,
+                    mla_layers
+                );
+                println!(
+                    "MLA          : q_lora_rank={} | kv_lora_rank={} | qk_rope_head_dim={} | v_head_dim={}",
+                    cfg.q_lora_rank,
+                    cfg.kv_lora_rank,
+                    cfg.qk_rope_head_dim,
+                    if cfg.v_head_dim > 0 {
+                        cfg.v_head_dim
+                    } else {
+                        cfg.head_dim
+                    }
+                );
+            } else {
+                println!(
+                    "Layers       : {} total ({} GatedDeltaNet, {} KV Attention)",
+                    cfg.num_layers,
+                    cfg.num_deltanet_layers(),
+                    cfg.num_kv_attention_layers()
+                );
+            }
             println!(
                 "Dimensions   : hidden={} | heads={}/{} | head_dim={} | ffn={} | ctx={}",
                 cfg.hidden_size,
@@ -676,7 +889,7 @@ fn run_inspect(args: &[String]) -> ExitCode {
 fn run_infer(args: &[String]) -> ExitCode {
     let Some(path) = args.first() else {
         eprintln!(
-            "usage: radian run <model.gguf> --prompt \"text\" [--backend auto|hip|cpu] [--device 0] [--max-tokens 64] [--temp 0.0] [--ctx 2048] [--graph|--no-graph] [--no-dot4]"
+            "usage: radian run <model.gguf> --prompt \"text\" [--backend auto|hip|vulkan|cpu] [--device 0] [--max-tokens 64] [--temp 0.0] [--ctx 2048] [--graph|--no-graph] [--no-dot4]"
         );
         return ExitCode::from(2);
     };
@@ -828,20 +1041,13 @@ fn run_infer(args: &[String]) -> ExitCode {
     );
 
     let pp_start = Instant::now();
-    let mut next_token = 0_u32;
-    for (pos, &tok) in prompt_tokens.iter().enumerate() {
-        match runner.forward_token(tok, pos) {
-            Ok(logits) => {
-                if pos + 1 == prompt_tokens.len() {
-                    next_token = sampler.sample(logits);
-                }
-            }
-            Err(err) => {
-                eprintln!("\nradian run: prefill failed at pos {pos}: {err}");
-                return ExitCode::FAILURE;
-            }
+    let mut next_token = match runner.prefill_tokens(&prompt_tokens, 0) {
+        Ok(logits) => sampler.sample(logits),
+        Err(err) => {
+            eprintln!("\nradian run: prefill failed: {err}");
+            return ExitCode::FAILURE;
         }
-    }
+    };
     let pp_secs = pp_start.elapsed().as_secs_f64();
 
     print!("{prompt}");
@@ -904,7 +1110,7 @@ fn run_infer(args: &[String]) -> ExitCode {
 fn run_bench(args: &[String]) -> ExitCode {
     let Some(path) = args.first() else {
         eprintln!(
-            "usage: radian bench <model.gguf> [--backend auto|hip|cpu] [--device 0] [--pp 32] [--tg 16] [--ctx 2048] [--graph|--no-graph] [--no-dot4]"
+            "usage: radian bench <model.gguf> [--backend auto|hip|vulkan|cpu] [--device 0] [--pp 32] [--tg 16] [--ctx 2048] [--graph|--no-graph] [--no-dot4]"
         );
         return ExitCode::from(2);
     };
@@ -1009,9 +1215,11 @@ fn run_bench(args: &[String]) -> ExitCode {
 
     let pp_start = Instant::now();
     let mut next_tok = 1_u32;
-    for pos in 0..pp_tokens {
-        let tok = ((pos % vocab_size) as u32).max(1);
-        match runner.forward_token(tok, pos) {
+    if pp_tokens > 0 {
+        let prompt_tokens: Vec<u32> = (0..pp_tokens)
+            .map(|pos| ((pos % vocab_size) as u32).max(1))
+            .collect();
+        match runner.prefill_tokens(&prompt_tokens, 0) {
             Ok(logits) => next_tok = sampler.sample(logits),
             Err(err) => {
                 eprintln!("radian bench: pp failed: {err}");
@@ -1076,9 +1284,9 @@ USAGE:
 COMMANDS:
     probe [--json]                 Inspect host runtimes, toolchains, and AMD GPU tiers
     inspect <model.gguf> [OPTS]    Inspect GGUF architecture, Spine/Expert footprint, and tokenizer
-    run <model.gguf> [OPTS]        Run Dense/MoE/Hybrid DeltaNet inference (--backend auto|hip|cpu)
-    bench <model.gguf> [OPTS]      Benchmark prefill/decode (--graph|--no-graph --no-dot4)
-    parity [--device N]            Verify HIP GPU kernels (incl. dot4, DeltaNet, MoE, Graph) vs CPU
+    run <model.gguf> [OPTS]        Run Dense/MoE/Hybrid DeltaNet/MLA inference (--backend auto|hip|vulkan|cpu)
+    bench <model.gguf> [OPTS]      Benchmark prefill/decode (--backend auto|hip|vulkan|cpu --graph|--no-graph --no-dot4)
+    parity [OPTS]                  Verify HIP or Vulkan kernels vs CPU (--backend hip|vulkan --device N)
     verify-shaders                 Compile & validate Vulkan Tier 1-3 GLSL shaders via glslc
     pack                           Convert GGUF to 4KB-aligned .strx expert pack (Phase 3)
     serve                          Start OpenAI-compatible HTTP server (Phase 4)

@@ -109,6 +109,19 @@ mod tests {
         assert!(HIP_KERNEL_SOURCE.contains("radian_gated_rmsnorm_f32"));
         assert!(HIP_KERNEL_SOURCE.contains("radian_moe_topk_f32"));
         assert!(HIP_KERNEL_SOURCE.contains("radian_gqa_decode_dyn_f32"));
+        assert!(HIP_KERNEL_SOURCE.contains("radian_deltanet_prep_gates_f32"));
+        assert!(HIP_KERNEL_SOURCE.contains("radian_split_qkv_f32"));
+        assert!(HIP_KERNEL_SOURCE.contains("radian_sigmoid_gate_axpy_f32"));
+        assert!(HIP_KERNEL_SOURCE.contains("radian_rmsnorm_rows_f32"));
+        assert!(HIP_KERNEL_SOURCE.contains("radian_gemm_f32"));
+        assert!(HIP_KERNEL_SOURCE.contains("radian_gemm_f16"));
+        assert!(HIP_KERNEL_SOURCE.contains("radian_gemm_q4_0"));
+        assert!(HIP_KERNEL_SOURCE.contains("radian_gemm_q8_0"));
+        assert!(HIP_KERNEL_SOURCE.contains("radian_gemm_q4_k"));
+        assert!(HIP_KERNEL_SOURCE.contains("radian_deltanet_chunk_wy_f32"));
+        assert!(HIP_KERNEL_SOURCE.contains("radian_rope_strided_dyn_f32"));
+        assert!(HIP_KERNEL_SOURCE.contains("radian_mla_q_absorb_f32"));
+        assert!(HIP_KERNEL_SOURCE.contains("radian_mla_decode_dyn_f32"));
     }
 
     #[test]

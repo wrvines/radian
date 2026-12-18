@@ -419,6 +419,10 @@ mod tests {
             mtp_heads: 0,
             deltanet_head_dim: 0,
             deltanet_conv_kernel: 0,
+            q_lora_rank: 0,
+            kv_lora_rank: 0,
+            qk_rope_head_dim: 0,
+            v_head_dim: 0,
         };
 
         let make_layer = || DenseLayerWeights {

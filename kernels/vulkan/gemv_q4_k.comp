@@ -1,0 +1,83 @@
+#version 450
+
+// Radian Vulkan Compute Shader: Strict Tier 1-3 Q4_K Decode GEMV (32-bit storage unpack).
+// Works on Polaris (gfx803), Vega (gfx900/906), and RDNA 1-4 without 8/16-bit storage.
+
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform PushConstants {
+    uint rows;
+    uint cols;
+} pc;
+
+layout(std430, binding = 0) readonly buffer WeightsRaw { uint w_u32[]; };
+layout(std430, binding = 1) readonly buffer InputX { float x[]; };
+layout(std430, binding = 2) writeonly buffer OutputY { float y[]; };
+
+uint load_u8(uint byte_offset) {
+    uint word = w_u32[byte_offset >> 2];
+    uint shift = (byte_offset & 3u) * 8u;
+    return (word >> shift) & 0xffu;
+}
+
+float load_f16(uint byte_offset) {
+    uint bits = load_u8(byte_offset) | (load_u8(byte_offset + 1u) << 8);
+    return unpackHalf2x16(bits).x;
+}
+
+void get_scale_min_k4(uint j, uint scales_off, out uint sc, out uint mn) {
+    if (j < 4u) {
+        sc = load_u8(scales_off + j) & 63u;
+        mn = load_u8(scales_off + j + 4u) & 63u;
+    } else {
+        uint s_j4 = load_u8(scales_off + j + 4u);
+        sc = (s_j4 & 0x0fu) | ((load_u8(scales_off + j - 4u) >> 6) << 4);
+        mn = (s_j4 >> 4) | ((load_u8(scales_off + j) >> 6) << 4);
+    }
+}
+
+void main() {
+    uint row = gl_GlobalInvocationID.x;
+    if (row >= pc.rows) {
+        return;
+    }
+
+    uint num_blocks = pc.cols >> 8;
+    uint row_base = row * num_blocks * 144u;
+    float total = 0.0;
+
+    for (uint b = 0u; b < num_blocks; ++b) {
+        uint blk = row_base + b * 144u;
+        float d = load_f16(blk);
+        float dmin = load_f16(blk + 2u);
+        uint scales_off = blk + 4u;
+        uint qs_off = blk + 16u;
+        uint x_base = b << 8;
+
+        for (uint g = 0u; g < 4u; ++g) {
+            uint sc1, m1, sc2, m2;
+            get_scale_min_k4(g * 2u, scales_off, sc1, m1);
+            get_scale_min_k4(g * 2u + 1u, scales_off, sc2, m2);
+            float d1 = d * float(sc1);
+            float min1 = dmin * float(m1);
+            float d2 = d * float(sc2);
+            float min2 = dmin * float(m2);
+
+            uint qg = qs_off + g * 32u;
+            uint xg = x_base + g * 64u;
+            float sq1 = 0.0, sx1 = 0.0, sq2 = 0.0, sx2 = 0.0;
+            for (uint l = 0u; l < 32u; ++l) {
+                uint packed = load_u8(qg + l);
+                float x1 = x[xg + l];
+                float x2 = x[xg + 32u + l];
+                sq1 += float(packed & 0x0fu) * x1;
+                sx1 += x1;
+                sq2 += float(packed >> 4) * x2;
+                sx2 += x2;
+            }
+            total += d1 * sq1 - min1 * sx1 + d2 * sq2 - min2 * sx2;
+        }
+    }
+
+    y[row] = total;
+}

@@ -253,6 +253,23 @@ struct KernelTable {
     deltanet_multihead_step_f32: HipFunction,
     gated_rmsnorm_f32: HipFunction,
     moe_topk_f32: HipFunction,
+    deltanet_prep_gates_f32: HipFunction,
+    split_qkv_f32: HipFunction,
+    sigmoid_gate_axpy_f32: HipFunction,
+    rmsnorm_rows_f32: HipFunction,
+    gemm_f32: HipFunction,
+    gemm_f16: HipFunction,
+    gemm_q4_0: HipFunction,
+    gemm_q8_0: HipFunction,
+    gemm_q4_k: HipFunction,
+    transpose_thd_to_htd_f32: HipFunction,
+    transpose_htd_to_thd_f32: HipFunction,
+    deltanet_chunk_wy_f32: HipFunction,
+    rope_strided_dyn_f32: HipFunction,
+    mla_split_kv_a_f32: HipFunction,
+    mla_kv_store_dyn_f32: HipFunction,
+    mla_q_absorb_f32: HipFunction,
+    mla_decode_dyn_f32: HipFunction,
 }
 
 /// Active HIP device context holding dynamically loaded kernels and compute stream for one AMD GPU.
@@ -347,6 +364,23 @@ impl HipContext {
             )?,
             gated_rmsnorm_f32: get_kernel(&api, module, "radian_gated_rmsnorm_f32")?,
             moe_topk_f32: get_kernel(&api, module, "radian_moe_topk_f32")?,
+            deltanet_prep_gates_f32: get_kernel(&api, module, "radian_deltanet_prep_gates_f32")?,
+            split_qkv_f32: get_kernel(&api, module, "radian_split_qkv_f32")?,
+            sigmoid_gate_axpy_f32: get_kernel(&api, module, "radian_sigmoid_gate_axpy_f32")?,
+            rmsnorm_rows_f32: get_kernel(&api, module, "radian_rmsnorm_rows_f32")?,
+            gemm_f32: get_kernel(&api, module, "radian_gemm_f32")?,
+            gemm_f16: get_kernel(&api, module, "radian_gemm_f16")?,
+            gemm_q4_0: get_kernel(&api, module, "radian_gemm_q4_0")?,
+            gemm_q8_0: get_kernel(&api, module, "radian_gemm_q8_0")?,
+            gemm_q4_k: get_kernel(&api, module, "radian_gemm_q4_k")?,
+            transpose_thd_to_htd_f32: get_kernel(&api, module, "radian_transpose_thd_to_htd_f32")?,
+            transpose_htd_to_thd_f32: get_kernel(&api, module, "radian_transpose_htd_to_thd_f32")?,
+            deltanet_chunk_wy_f32: get_kernel(&api, module, "radian_deltanet_chunk_wy_f32")?,
+            rope_strided_dyn_f32: get_kernel(&api, module, "radian_rope_strided_dyn_f32")?,
+            mla_split_kv_a_f32: get_kernel(&api, module, "radian_mla_split_kv_a_f32")?,
+            mla_kv_store_dyn_f32: get_kernel(&api, module, "radian_mla_kv_store_dyn_f32")?,
+            mla_q_absorb_f32: get_kernel(&api, module, "radian_mla_q_absorb_f32")?,
+            mla_decode_dyn_f32: get_kernel(&api, module, "radian_mla_decode_dyn_f32")?,
         };
 
         Ok(Self {
@@ -927,6 +961,32 @@ impl HipContext {
         cols: usize,
         x: &HipBuffer,
     ) -> Result<()> {
+        self.gemv_quant_io_offset(
+            out,
+            0,
+            weights,
+            weight_byte_offset,
+            ggml_type,
+            rows,
+            cols,
+            x,
+            0,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemv_quant_io_offset(
+        &self,
+        out: &HipBuffer,
+        out_byte_offset: usize,
+        weights: &HipBuffer,
+        weight_byte_offset: usize,
+        ggml_type: GgmlType,
+        rows: usize,
+        cols: usize,
+        x: &HipBuffer,
+        x_byte_offset: usize,
+    ) -> Result<()> {
         let func = match ggml_type {
             GgmlType::F32 => self.kernels.gemv_f32,
             GgmlType::F16 => self.kernels.gemv_f16,
@@ -944,9 +1004,9 @@ impl HipContext {
             }
         };
 
-        let mut p_out = out.device_ptr();
+        let mut p_out = out.device_ptr_at(out_byte_offset)?;
         let mut p_w = weights.device_ptr_at(weight_byte_offset)?;
-        let mut p_x = x.device_ptr();
+        let mut p_x = x.device_ptr_at(x_byte_offset)?;
         let mut rows_i = rows as c_int;
         let mut cols_i = cols as c_int;
         let mut params: [*mut c_void; 5] = [
@@ -1225,6 +1285,702 @@ impl HipContext {
         self.launch(self.kernels.moe_topk_f32, 1, 256, &mut params)
     }
 
+    /// Compute per-head Gated DeltaNet decay and beta scalars on GPU.
+    #[allow(clippy::too_many_arguments)]
+    pub fn deltanet_prep_gates(
+        &self,
+        out_decays: &HipBuffer,
+        out_betas: &HipBuffer,
+        alpha_raw: &HipBuffer,
+        beta_raw: &HipBuffer,
+        a_log: &HipBuffer,
+        dt_bias: &HipBuffer,
+        num_heads: usize,
+    ) -> Result<()> {
+        let mut p_dec = out_decays.device_ptr();
+        let mut p_beta = out_betas.device_ptr();
+        let mut p_a = alpha_raw.device_ptr();
+        let mut p_b = beta_raw.device_ptr();
+        let mut p_alog = a_log.device_ptr();
+        let mut p_dt = dt_bias.device_ptr();
+        let mut nh = num_heads as c_int;
+        let mut params: [*mut c_void; 7] = [
+            ptr::addr_of_mut!(p_dec).cast(),
+            ptr::addr_of_mut!(p_beta).cast(),
+            ptr::addr_of_mut!(p_a).cast(),
+            ptr::addr_of_mut!(p_b).cast(),
+            ptr::addr_of_mut!(p_alog).cast(),
+            ptr::addr_of_mut!(p_dt).cast(),
+            ptr::addr_of_mut!(nh).cast(),
+        ];
+        let grid = (num_heads as c_uint).div_ceil(256);
+        self.launch(self.kernels.deltanet_prep_gates_f32, grid, 256, &mut params)
+    }
+
+    pub fn split_qkv(
+        &self,
+        q: &HipBuffer,
+        k: &HipBuffer,
+        v: &HipBuffer,
+        qkv: &HipBuffer,
+        qk_dim: usize,
+        v_dim: usize,
+    ) -> Result<()> {
+        let mut p_q = q.device_ptr();
+        let mut p_k = k.device_ptr();
+        let mut p_v = v.device_ptr();
+        let mut p_qkv = qkv.device_ptr();
+        let mut qk_i = qk_dim as c_int;
+        let mut v_i = v_dim as c_int;
+        let mut params: [*mut c_void; 6] = [
+            ptr::addr_of_mut!(p_q).cast(),
+            ptr::addr_of_mut!(p_k).cast(),
+            ptr::addr_of_mut!(p_v).cast(),
+            ptr::addr_of_mut!(p_qkv).cast(),
+            ptr::addr_of_mut!(qk_i).cast(),
+            ptr::addr_of_mut!(v_i).cast(),
+        ];
+        let total = (2 * qk_dim + v_dim) as c_uint;
+        self.launch(
+            self.kernels.split_qkv_f32,
+            total.div_ceil(256),
+            256,
+            &mut params,
+        )
+    }
+
+    /// Fused shared-expert sigmoid gate: `dst[i] += sigmoid(dot(x, gate_w)) * src[i]`.
+    pub fn sigmoid_gate_axpy(
+        &self,
+        dst: &HipBuffer,
+        src: &HipBuffer,
+        x: &HipBuffer,
+        gate_w: &HipBuffer,
+        n: usize,
+    ) -> Result<()> {
+        let mut p_dst = dst.device_ptr();
+        let mut p_src = src.device_ptr();
+        let mut p_x = x.device_ptr();
+        let mut p_gw = gate_w.device_ptr();
+        let mut n_i = n as c_int;
+        let mut params: [*mut c_void; 5] = [
+            ptr::addr_of_mut!(p_dst).cast(),
+            ptr::addr_of_mut!(p_src).cast(),
+            ptr::addr_of_mut!(p_x).cast(),
+            ptr::addr_of_mut!(p_gw).cast(),
+            ptr::addr_of_mut!(n_i).cast(),
+        ];
+        self.launch(self.kernels.sigmoid_gate_axpy_f32, 1, 256, &mut params)
+    }
+
+    /// Batched row-wise RMSNorm for `n_tokens` contiguous vectors of length `n`.
+    pub fn rmsnorm_rows(
+        &self,
+        out: &HipBuffer,
+        x: &HipBuffer,
+        weight: &HipBuffer,
+        n_tokens: usize,
+        n: usize,
+        eps: f32,
+    ) -> Result<()> {
+        if n_tokens == 0 {
+            return Ok(());
+        }
+        let mut p_out = out.device_ptr();
+        let mut p_x = x.device_ptr();
+        let mut p_w = weight.device_ptr();
+        let mut n_i = n as c_int;
+        let mut eps_f = eps;
+        let mut params: [*mut c_void; 5] = [
+            ptr::addr_of_mut!(p_out).cast(),
+            ptr::addr_of_mut!(p_x).cast(),
+            ptr::addr_of_mut!(p_w).cast(),
+            ptr::addr_of_mut!(n_i).cast(),
+            ptr::addr_of_mut!(eps_f).cast(),
+        ];
+        self.launch(
+            self.kernels.rmsnorm_rows_f32,
+            n_tokens as c_uint,
+            256,
+            &mut params,
+        )
+    }
+
+    /// Batched prefill GEMM: `out[t, r] = sum_k w[r, k] * x[t, k]`.
+    ///
+    /// Uses 32x32 LDS-tiled GEMM for `F32`/`F16`, 8-token register-blocked Wave32 GEMM for
+    /// `Q4_0`/`Q8_0`/`Q4K`, and falls back to per-token `gemv_quant_io_offset` for other dtypes.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemm_quant(
+        &self,
+        out: &HipBuffer,
+        weights: &HipBuffer,
+        ggml_type: GgmlType,
+        m_rows: usize,
+        n_tokens: usize,
+        k_cols: usize,
+        x: &HipBuffer,
+    ) -> Result<()> {
+        if n_tokens == 0 || m_rows == 0 {
+            return Ok(());
+        }
+        if n_tokens == 1 {
+            return self.gemv_quant(out, weights, ggml_type, m_rows, k_cols, x);
+        }
+
+        match ggml_type {
+            GgmlType::F32 | GgmlType::F16 => {
+                let func = if ggml_type == GgmlType::F32 {
+                    self.kernels.gemm_f32
+                } else {
+                    self.kernels.gemm_f16
+                };
+                let mut p_out = out.device_ptr();
+                let mut p_w = weights.device_ptr();
+                let mut p_x = x.device_ptr();
+                let mut m_i = m_rows as c_int;
+                let mut n_i = n_tokens as c_int;
+                let mut k_i = k_cols as c_int;
+                let mut params: [*mut c_void; 6] = [
+                    ptr::addr_of_mut!(p_out).cast(),
+                    ptr::addr_of_mut!(p_w).cast(),
+                    ptr::addr_of_mut!(p_x).cast(),
+                    ptr::addr_of_mut!(m_i).cast(),
+                    ptr::addr_of_mut!(n_i).cast(),
+                    ptr::addr_of_mut!(k_i).cast(),
+                ];
+                self.launch_2d(
+                    func,
+                    (m_rows as c_uint).div_ceil(32),
+                    (n_tokens as c_uint).div_ceil(32),
+                    16,
+                    16,
+                    &mut params,
+                )
+            }
+            GgmlType::Q4_0 | GgmlType::Q8_0 | GgmlType::Q4K => {
+                let func = match ggml_type {
+                    GgmlType::Q4_0 => self.kernels.gemm_q4_0,
+                    GgmlType::Q8_0 => self.kernels.gemm_q8_0,
+                    GgmlType::Q4K => self.kernels.gemm_q4_k,
+                    _ => unreachable!(),
+                };
+                let mut p_out = out.device_ptr();
+                let mut p_w = weights.device_ptr();
+                let mut p_x = x.device_ptr();
+                let mut m_i = m_rows as c_int;
+                let mut n_i = n_tokens as c_int;
+                let mut k_i = k_cols as c_int;
+                let mut params: [*mut c_void; 6] = [
+                    ptr::addr_of_mut!(p_out).cast(),
+                    ptr::addr_of_mut!(p_w).cast(),
+                    ptr::addr_of_mut!(p_x).cast(),
+                    ptr::addr_of_mut!(m_i).cast(),
+                    ptr::addr_of_mut!(n_i).cast(),
+                    ptr::addr_of_mut!(k_i).cast(),
+                ];
+                self.launch_2d(
+                    func,
+                    (m_rows as c_uint).div_ceil(4),
+                    (n_tokens as c_uint).div_ceil(8),
+                    128,
+                    1,
+                    &mut params,
+                )
+            }
+            _ => {
+                for t in 0..n_tokens {
+                    self.gemv_quant_io_offset(
+                        out,
+                        t * m_rows * 4,
+                        weights,
+                        0,
+                        ggml_type,
+                        m_rows,
+                        k_cols,
+                        x,
+                        t * k_cols * 4,
+                    )?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    pub fn transpose_thd_to_htd(
+        &self,
+        dst: &HipBuffer,
+        src: &HipBuffer,
+        seq_len: usize,
+        num_heads: usize,
+        head_dim: usize,
+    ) -> Result<()> {
+        let mut p_dst = dst.device_ptr();
+        let mut p_src = src.device_ptr();
+        let mut t_i = seq_len as c_int;
+        let mut h_i = num_heads as c_int;
+        let mut d_i = head_dim as c_int;
+        let mut params: [*mut c_void; 5] = [
+            ptr::addr_of_mut!(p_dst).cast(),
+            ptr::addr_of_mut!(p_src).cast(),
+            ptr::addr_of_mut!(t_i).cast(),
+            ptr::addr_of_mut!(h_i).cast(),
+            ptr::addr_of_mut!(d_i).cast(),
+        ];
+        let total = (seq_len * num_heads * head_dim) as c_uint;
+        self.launch(
+            self.kernels.transpose_thd_to_htd_f32,
+            total.div_ceil(256),
+            256,
+            &mut params,
+        )
+    }
+
+    pub fn transpose_htd_to_thd(
+        &self,
+        dst: &HipBuffer,
+        src: &HipBuffer,
+        seq_len: usize,
+        num_heads: usize,
+        head_dim: usize,
+    ) -> Result<()> {
+        let mut p_dst = dst.device_ptr();
+        let mut p_src = src.device_ptr();
+        let mut t_i = seq_len as c_int;
+        let mut h_i = num_heads as c_int;
+        let mut d_i = head_dim as c_int;
+        let mut params: [*mut c_void; 5] = [
+            ptr::addr_of_mut!(p_dst).cast(),
+            ptr::addr_of_mut!(p_src).cast(),
+            ptr::addr_of_mut!(t_i).cast(),
+            ptr::addr_of_mut!(h_i).cast(),
+            ptr::addr_of_mut!(d_i).cast(),
+        ];
+        let total = (seq_len * num_heads * head_dim) as c_uint;
+        self.launch(
+            self.kernels.transpose_htd_to_thd_f32,
+            total.div_ceil(256),
+            256,
+            &mut params,
+        )
+    }
+
+    /// Multi-head chunkwise WY Gated DeltaNet prefill (`chunk_size <= 64`, head-major layout).
+    #[allow(clippy::too_many_arguments)]
+    pub fn deltanet_chunk_prefill(
+        &self,
+        states: &HipBuffer,
+        out: &HipBuffer,
+        q: &HipBuffer,
+        k: &HipBuffer,
+        v: &HipBuffer,
+        decays: &HipBuffer,
+        betas: &HipBuffer,
+        workspace: &HipBuffer,
+        num_heads: usize,
+        seq_len: usize,
+        dk: usize,
+        dv: usize,
+        chunk_size: usize,
+    ) -> Result<()> {
+        let eff_chunk = chunk_size.clamp(1, 64);
+        let needed = deltanet_chunk_prefill_workspace_elems(num_heads, dk, dv, eff_chunk) * 4;
+        if workspace.len_bytes() < needed {
+            return Err(RadianError::InvalidShape(format!(
+                "deltanet_chunk_prefill workspace {} bytes < required {needed} bytes",
+                workspace.len_bytes()
+            )));
+        }
+        let mut p_s = states.device_ptr();
+        let mut p_out = out.device_ptr();
+        let mut p_q = q.device_ptr();
+        let mut p_k = k.device_ptr();
+        let mut p_v = v.device_ptr();
+        let mut p_dec = decays.device_ptr();
+        let mut p_beta = betas.device_ptr();
+        let mut p_ws = workspace.device_ptr();
+        let mut seq_i = seq_len as c_int;
+        let mut dk_i = dk as c_int;
+        let mut dv_i = dv as c_int;
+        let mut c_i = eff_chunk as c_int;
+        let mut params: [*mut c_void; 12] = [
+            ptr::addr_of_mut!(p_s).cast(),
+            ptr::addr_of_mut!(p_out).cast(),
+            ptr::addr_of_mut!(p_q).cast(),
+            ptr::addr_of_mut!(p_k).cast(),
+            ptr::addr_of_mut!(p_v).cast(),
+            ptr::addr_of_mut!(p_dec).cast(),
+            ptr::addr_of_mut!(p_beta).cast(),
+            ptr::addr_of_mut!(p_ws).cast(),
+            ptr::addr_of_mut!(seq_i).cast(),
+            ptr::addr_of_mut!(dk_i).cast(),
+            ptr::addr_of_mut!(dv_i).cast(),
+            ptr::addr_of_mut!(c_i).cast(),
+        ];
+        self.launch(
+            self.kernels.deltanet_chunk_wy_f32,
+            num_heads as c_uint,
+            128,
+            &mut params,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn rope_strided_inplace_dyn(
+        &self,
+        vec: &HipBuffer,
+        num_heads: usize,
+        head_stride: usize,
+        offset: usize,
+        rope_dim: usize,
+        step_params: &HipBuffer,
+        rope_theta: f32,
+        neox_style: bool,
+    ) -> Result<()> {
+        if rope_dim == 0 {
+            return Ok(());
+        }
+        let mut p_vec = vec.device_ptr();
+        let mut stride_i = head_stride as c_int;
+        let mut off_i = offset as c_int;
+        let mut rdim_i = rope_dim as c_int;
+        let mut p_step = step_params.device_ptr();
+        let mut theta = rope_theta;
+        let mut neox = c_int::from(neox_style);
+        let mut params: [*mut c_void; 7] = [
+            ptr::addr_of_mut!(p_vec).cast(),
+            ptr::addr_of_mut!(stride_i).cast(),
+            ptr::addr_of_mut!(off_i).cast(),
+            ptr::addr_of_mut!(rdim_i).cast(),
+            ptr::addr_of_mut!(p_step).cast(),
+            ptr::addr_of_mut!(theta).cast(),
+            ptr::addr_of_mut!(neox).cast(),
+        ];
+        let block = ((rope_dim / 2) as c_uint).clamp(32, 256);
+        self.launch(
+            self.kernels.rope_strided_dyn_f32,
+            num_heads as c_uint,
+            block,
+            &mut params,
+        )
+    }
+
+    pub fn mla_split_kv_a(
+        &self,
+        c_kv: &HipBuffer,
+        k_pe: &HipBuffer,
+        kv_a: &HipBuffer,
+        kv_lora_rank: usize,
+        d_rope: usize,
+    ) -> Result<()> {
+        let mut p_c = c_kv.device_ptr();
+        let mut p_k = k_pe.device_ptr();
+        let mut p_in = kv_a.device_ptr();
+        let mut rank_i = kv_lora_rank as c_int;
+        let mut rope_i = d_rope as c_int;
+        let mut params: [*mut c_void; 5] = [
+            ptr::addr_of_mut!(p_c).cast(),
+            ptr::addr_of_mut!(p_k).cast(),
+            ptr::addr_of_mut!(p_in).cast(),
+            ptr::addr_of_mut!(rank_i).cast(),
+            ptr::addr_of_mut!(rope_i).cast(),
+        ];
+        let total = (kv_lora_rank + d_rope) as c_uint;
+        self.launch(
+            self.kernels.mla_split_kv_a_f32,
+            total.div_ceil(256),
+            256,
+            &mut params,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn mla_kv_store_dyn(
+        &self,
+        ckv_cache: &HipBuffer,
+        kpe_cache: &HipBuffer,
+        c_kv: &HipBuffer,
+        k_pe: &HipBuffer,
+        step_params: &HipBuffer,
+        kv_lora_rank: usize,
+        d_rope: usize,
+    ) -> Result<()> {
+        let mut p_cc = ckv_cache.device_ptr();
+        let mut p_kc = kpe_cache.device_ptr();
+        let mut p_c = c_kv.device_ptr();
+        let mut p_k = k_pe.device_ptr();
+        let mut p_step = step_params.device_ptr();
+        let mut rank_i = kv_lora_rank as c_int;
+        let mut rope_i = d_rope as c_int;
+        let mut params: [*mut c_void; 7] = [
+            ptr::addr_of_mut!(p_cc).cast(),
+            ptr::addr_of_mut!(p_kc).cast(),
+            ptr::addr_of_mut!(p_c).cast(),
+            ptr::addr_of_mut!(p_k).cast(),
+            ptr::addr_of_mut!(p_step).cast(),
+            ptr::addr_of_mut!(rank_i).cast(),
+            ptr::addr_of_mut!(rope_i).cast(),
+        ];
+        let total = (kv_lora_rank + d_rope) as c_uint;
+        self.launch(
+            self.kernels.mla_kv_store_dyn_f32,
+            total.div_ceil(256),
+            256,
+            &mut params,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn mla_q_absorb(
+        &self,
+        out_q_abs: &HipBuffer,
+        q: &HipBuffer,
+        w_uk_t: &HipBuffer,
+        num_heads: usize,
+        d_nope: usize,
+        d_rope: usize,
+        kv_lora_rank: usize,
+    ) -> Result<()> {
+        let mut p_out = out_q_abs.device_ptr();
+        let mut p_q = q.device_ptr();
+        let mut p_w = w_uk_t.device_ptr();
+        let mut dn_i = d_nope as c_int;
+        let mut dr_i = d_rope as c_int;
+        let mut rank_i = kv_lora_rank as c_int;
+        let mut params: [*mut c_void; 6] = [
+            ptr::addr_of_mut!(p_out).cast(),
+            ptr::addr_of_mut!(p_q).cast(),
+            ptr::addr_of_mut!(p_w).cast(),
+            ptr::addr_of_mut!(dn_i).cast(),
+            ptr::addr_of_mut!(dr_i).cast(),
+            ptr::addr_of_mut!(rank_i).cast(),
+        ];
+        self.launch_2d(
+            self.kernels.mla_q_absorb_f32,
+            (kv_lora_rank as c_uint).div_ceil(4),
+            num_heads as c_uint,
+            128,
+            1,
+            &mut params,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn mla_decode_dyn(
+        &self,
+        out_latent: &HipBuffer,
+        q_abs: &HipBuffer,
+        q: &HipBuffer,
+        ckv_cache: &HipBuffer,
+        kpe_cache: &HipBuffer,
+        step_params: &HipBuffer,
+        num_heads: usize,
+        d_nope: usize,
+        d_rope: usize,
+        kv_lora_rank: usize,
+        scale: f32,
+    ) -> Result<()> {
+        let mut p_out = out_latent.device_ptr();
+        let mut p_qa = q_abs.device_ptr();
+        let mut p_q = q.device_ptr();
+        let mut p_cc = ckv_cache.device_ptr();
+        let mut p_kc = kpe_cache.device_ptr();
+        let mut p_step = step_params.device_ptr();
+        let mut dn_i = d_nope as c_int;
+        let mut dr_i = d_rope as c_int;
+        let mut rank_i = kv_lora_rank as c_int;
+        let mut scale_f = scale;
+        let mut params: [*mut c_void; 10] = [
+            ptr::addr_of_mut!(p_out).cast(),
+            ptr::addr_of_mut!(p_qa).cast(),
+            ptr::addr_of_mut!(p_q).cast(),
+            ptr::addr_of_mut!(p_cc).cast(),
+            ptr::addr_of_mut!(p_kc).cast(),
+            ptr::addr_of_mut!(p_step).cast(),
+            ptr::addr_of_mut!(dn_i).cast(),
+            ptr::addr_of_mut!(dr_i).cast(),
+            ptr::addr_of_mut!(rank_i).cast(),
+            ptr::addr_of_mut!(scale_f).cast(),
+        ];
+        self.launch(
+            self.kernels.mla_decode_dyn_f32,
+            num_heads as c_uint,
+            128,
+            &mut params,
+        )
+    }
+
+    pub fn add_inplace_offset(
+        &self,
+        dst: &HipBuffer,
+        dst_byte_offset: usize,
+        rhs: &HipBuffer,
+        n: usize,
+    ) -> Result<()> {
+        let mut p_dst = dst.device_ptr_at(dst_byte_offset)?;
+        let mut p_rhs = rhs.device_ptr();
+        let mut n_i = n as c_int;
+        let mut params: [*mut c_void; 3] = [
+            ptr::addr_of_mut!(p_dst).cast(),
+            ptr::addr_of_mut!(p_rhs).cast(),
+            ptr::addr_of_mut!(n_i).cast(),
+        ];
+        self.launch(
+            self.kernels.add_f32,
+            (n as c_uint).div_ceil(256),
+            256,
+            &mut params,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn rope_inplace_offset(
+        &self,
+        vec: &HipBuffer,
+        vec_byte_offset: usize,
+        num_heads: usize,
+        head_dim: usize,
+        pos: usize,
+        rope_theta: f32,
+        neox_style: bool,
+    ) -> Result<()> {
+        let mut p_vec = vec.device_ptr_at(vec_byte_offset)?;
+        let mut hd = head_dim as c_int;
+        let mut pos_i = pos as c_int;
+        let mut theta = rope_theta;
+        let mut neox = c_int::from(neox_style);
+        let mut params: [*mut c_void; 5] = [
+            ptr::addr_of_mut!(p_vec).cast(),
+            ptr::addr_of_mut!(hd).cast(),
+            ptr::addr_of_mut!(pos_i).cast(),
+            ptr::addr_of_mut!(theta).cast(),
+            ptr::addr_of_mut!(neox).cast(),
+        ];
+        let block = ((head_dim / 2) as c_uint).clamp(32, 256);
+        self.launch(
+            self.kernels.rope_f32,
+            num_heads as c_uint,
+            block,
+            &mut params,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn kv_store_offset(
+        &self,
+        k_cache: &HipBuffer,
+        v_cache: &HipBuffer,
+        k: &HipBuffer,
+        k_byte_offset: usize,
+        v: &HipBuffer,
+        v_byte_offset: usize,
+        pos: usize,
+        kv_dim: usize,
+    ) -> Result<()> {
+        let mut p_kc = k_cache.device_ptr();
+        let mut p_vc = v_cache.device_ptr();
+        let mut p_k = k.device_ptr_at(k_byte_offset)?;
+        let mut p_v = v.device_ptr_at(v_byte_offset)?;
+        let mut pos_i = pos as c_int;
+        let mut dim_i = kv_dim as c_int;
+        let mut params: [*mut c_void; 6] = [
+            ptr::addr_of_mut!(p_kc).cast(),
+            ptr::addr_of_mut!(p_vc).cast(),
+            ptr::addr_of_mut!(p_k).cast(),
+            ptr::addr_of_mut!(p_v).cast(),
+            ptr::addr_of_mut!(pos_i).cast(),
+            ptr::addr_of_mut!(dim_i).cast(),
+        ];
+        self.launch(
+            self.kernels.kv_store_f32,
+            (kv_dim as c_uint).div_ceil(256),
+            256,
+            &mut params,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn gqa_decode_offset(
+        &self,
+        out: &HipBuffer,
+        out_byte_offset: usize,
+        q: &HipBuffer,
+        q_byte_offset: usize,
+        k_cache: &HipBuffer,
+        v_cache: &HipBuffer,
+        seq_len: usize,
+        num_q_heads: usize,
+        num_kv_heads: usize,
+        head_dim: usize,
+    ) -> Result<()> {
+        let mut p_out = out.device_ptr_at(out_byte_offset)?;
+        let mut p_q = q.device_ptr_at(q_byte_offset)?;
+        let mut p_kc = k_cache.device_ptr();
+        let mut p_vc = v_cache.device_ptr();
+        let mut seq_i = seq_len as c_int;
+        let mut qh_i = num_q_heads as c_int;
+        let mut kvh_i = num_kv_heads as c_int;
+        let mut hd_i = head_dim as c_int;
+        let mut params: [*mut c_void; 8] = [
+            ptr::addr_of_mut!(p_out).cast(),
+            ptr::addr_of_mut!(p_q).cast(),
+            ptr::addr_of_mut!(p_kc).cast(),
+            ptr::addr_of_mut!(p_vc).cast(),
+            ptr::addr_of_mut!(seq_i).cast(),
+            ptr::addr_of_mut!(qh_i).cast(),
+            ptr::addr_of_mut!(kvh_i).cast(),
+            ptr::addr_of_mut!(hd_i).cast(),
+        ];
+        self.launch(
+            self.kernels.gqa_decode_f32,
+            num_q_heads as c_uint,
+            128,
+            &mut params,
+        )
+    }
+
+    pub fn copy_d2d_async(
+        &self,
+        dst: &HipBuffer,
+        dst_byte_offset: usize,
+        src: &HipBuffer,
+        src_byte_offset: usize,
+        len_bytes: usize,
+    ) -> Result<()> {
+        if len_bytes == 0 {
+            return Ok(());
+        }
+        if dst_byte_offset + len_bytes > dst.len_bytes()
+            || src_byte_offset + len_bytes > src.len_bytes()
+        {
+            return Err(RadianError::InvalidShape(
+                "HIP D2D async copy out of bounds".into(),
+            ));
+        }
+        let p_dst = dst.device_ptr_at(dst_byte_offset)?;
+        let p_src = src.device_ptr_at(src_byte_offset)?;
+        self.make_current()?;
+        unsafe {
+            if let Some(memcpy_async) = self.api.hip_memcpy_async {
+                self.api.check(
+                    memcpy_async(
+                        p_dst,
+                        p_src,
+                        len_bytes,
+                        HIP_MEMCPY_DEVICE_TO_DEVICE,
+                        self.stream,
+                    ),
+                    "hipMemcpyAsync(D2D)",
+                )
+            } else {
+                self.api.check(
+                    (self.api.hip_memcpy)(p_dst, p_src, len_bytes, HIP_MEMCPY_DEVICE_TO_DEVICE),
+                    "hipMemcpy(D2D)",
+                )
+            }
+        }
+    }
+
     fn make_current(&self) -> Result<()> {
         unsafe {
             self.api
@@ -1239,16 +1995,28 @@ impl HipContext {
         block_x: c_uint,
         params: &mut [*mut c_void],
     ) -> Result<()> {
+        self.launch_2d(func, grid_x, 1, block_x, 1, params)
+    }
+
+    fn launch_2d(
+        &self,
+        func: HipFunction,
+        grid_x: c_uint,
+        grid_y: c_uint,
+        block_x: c_uint,
+        block_y: c_uint,
+        params: &mut [*mut c_void],
+    ) -> Result<()> {
         self.make_current()?;
         unsafe {
             self.api.check(
                 (self.api.hip_module_launch_kernel)(
                     func,
                     grid_x.max(1),
+                    grid_y.max(1),
                     1,
-                    1,
-                    block_x,
-                    1,
+                    block_x.max(1),
+                    block_y.max(1),
                     1,
                     0,
                     self.stream,
@@ -1259,6 +2027,16 @@ impl HipContext {
             )
         }
     }
+}
+
+/// Required FP32 workspace element count for [`HipContext::deltanet_chunk_prefill`].
+pub fn deltanet_chunk_prefill_workspace_elems(
+    num_heads: usize,
+    dk: usize,
+    dv: usize,
+    chunk_size: usize,
+) -> usize {
+    num_heads * chunk_size.clamp(1, 64) * (dk + dv)
 }
 
 impl Drop for HipContext {

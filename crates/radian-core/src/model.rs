@@ -49,6 +49,14 @@ pub struct ModelConfig {
     pub deltanet_head_dim: usize,
     /// Causal depthwise conv1d kernel size for DeltaNet layers (typically 4).
     pub deltanet_conv_kernel: usize,
+    /// DeepSeek MLA query LoRA compression rank (0 if uncompressed or non-MLA).
+    pub q_lora_rank: usize,
+    /// DeepSeek MLA KV latent compression rank (0 if non-MLA).
+    pub kv_lora_rank: usize,
+    /// DeepSeek MLA decoupled RoPE head dimension (0 if non-MLA).
+    pub qk_rope_head_dim: usize,
+    /// Value head dimension when different from `head_dim` (0 means equal to `head_dim`).
+    pub v_head_dim: usize,
 }
 
 impl ModelConfig {
@@ -69,6 +77,13 @@ impl ModelConfig {
         self.layer_schedule
             .iter()
             .filter(|kind| **kind == LayerKind::GatedDeltaNet)
+            .count()
+    }
+
+    pub fn num_mla_layers(&self) -> usize {
+        self.layer_schedule
+            .iter()
+            .filter(|kind| **kind == LayerKind::MlaAttention)
             .count()
     }
 
@@ -132,6 +147,10 @@ mod tests {
             mtp_heads: 2,
             deltanet_head_dim: 128,
             deltanet_conv_kernel: 4,
+            q_lora_rank: 0,
+            kv_lora_rank: 0,
+            qk_rope_head_dim: 0,
+            v_head_dim: 0,
         };
         assert!(cfg.validate().is_ok());
         assert_eq!(cfg.num_deltanet_layers(), 30);

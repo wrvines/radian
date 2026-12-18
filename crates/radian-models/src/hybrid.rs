@@ -2,9 +2,10 @@ use std::path::Path;
 
 use radian_backend_cpu::dequant::{dequantize_row, row_bytes};
 use radian_backend_cpu::ops::{
-    axpy_inplace, causal_conv1d_step, deltanet_multihead_step_ref, embedding_lookup, gated_rmsnorm,
-    gqa_attention_decode, l2_norm_heads_inplace, matvec_quant, moe_router_topk, rmsnorm,
-    rope_inplace, silu_mul_inplace, MoeRoutingMode,
+    axpy_inplace, causal_conv1d_step, deltanet_multihead_step_ref, deltanet_prep_gates,
+    embedding_lookup, gated_rmsnorm, gqa_attention_decode, l2_norm_heads_inplace, matvec_quant,
+    mla_attention_decode, mla_q_absorb, moe_router_topk, rmsnorm, rope_inplace,
+    rope_strided_inplace, sigmoid_gate_axpy, silu_mul_inplace, MoeRoutingMode,
 };
 use radian_core::{LayerKind, ModelConfig, RadianError, Result};
 use radian_formats::{GgmlType, GgufFile};
@@ -97,11 +98,66 @@ impl DeltaNetMixerWeights {
     }
 }
 
+/// DeepSeek MLA query projection (compressed LoRA for V2/V3/R1, or direct for V2-Lite).
+#[derive(Debug, Clone)]
+pub enum MlaQueryProj {
+    Direct {
+        wq: QuantMatrix,
+    },
+    Compressed {
+        wq_a: QuantMatrix,
+        q_a_norm: Vec<f32>,
+        wq_b: QuantMatrix,
+    },
+}
+
+/// DeepSeek Multi-Head Latent Attention (MLA) mixer weights with decoupled RoPE.
+#[derive(Debug, Clone)]
+pub struct MlaMixerWeights {
+    pub num_heads: usize,
+    pub d_nope: usize,
+    pub d_rope: usize,
+    pub d_v: usize,
+    pub kv_lora_rank: usize,
+    pub q_proj: MlaQueryProj,
+    /// `hidden_size -> kv_lora_rank + d_rope` (concatenated `[c_kv, k_pe]`).
+    pub w_kv_a_mqa: QuantMatrix,
+    /// RMSNorm weight over `c_kv` (`[kv_lora_rank]`).
+    pub kv_a_norm: Vec<f32>,
+    /// `kv_lora_rank -> num_heads * (d_nope + d_v)` (per head: `d_nope` rows `W_uk`, `d_v` rows `W_uv`).
+    pub w_kv_b: QuantMatrix,
+    /// Output projection `num_heads * d_v -> hidden_size`.
+    pub wo: QuantMatrix,
+    pub attn_scale: f32,
+}
+
+impl MlaMixerWeights {
+    pub fn q_head_dim(&self) -> usize {
+        self.d_nope + self.d_rope
+    }
+
+    pub fn q_dim(&self) -> usize {
+        self.num_heads * self.q_head_dim()
+    }
+
+    pub fn v_dim(&self) -> usize {
+        self.num_heads * self.d_v
+    }
+
+    pub fn q_lora_rank(&self) -> usize {
+        match &self.q_proj {
+            MlaQueryProj::Direct { .. } => 0,
+            MlaQueryProj::Compressed { wq_a, .. } => wq_a.rows,
+        }
+    }
+}
+
 /// Sequence mixer for a single transformer block.
 #[derive(Debug, Clone)]
 pub enum SequenceMixerWeights {
     Attention(AttentionMixerWeights),
     GatedDeltaNet(DeltaNetMixerWeights),
+    Mla(Box<MlaMixerWeights>),
 }
 
 /// Dense SwiGLU feed-forward block weights.
@@ -188,6 +244,21 @@ pub struct HybridState {
     dn_betas: Vec<f32>,
     dn_out: Vec<f32>,
     dn_norm_out: Vec<f32>,
+    // DeepSeek MLA scratch (compressed (c_kv, k_pe) stored in paged KV pool for CoW rollback)
+    pool_kv_dim: usize,
+    mla_q_a: Vec<f32>,
+    mla_q_a_norm: Vec<f32>,
+    mla_q: Vec<f32>,
+    mla_kv_a: Vec<f32>,
+    mla_c_kv: Vec<f32>,
+    mla_k_pe: Vec<f32>,
+    mla_q_abs: Vec<f32>,
+    mla_o_latent: Vec<f32>,
+    mla_attn_out: Vec<f32>,
+    mla_ckv_contig: Vec<f32>,
+    mla_kpe_contig: Vec<f32>,
+    mla_k_pad: Vec<f32>,
+    mla_v_pad: Vec<f32>,
     // FFN / MoE scratch
     proj_out: Vec<f32>,
     moe_accum: Vec<f32>,
@@ -202,8 +273,36 @@ pub struct HybridState {
 impl HybridState {
     pub fn new(model: &HybridModel, max_seq_len: usize, max_checkpoints: usize) -> Result<Self> {
         let cfg = &model.config;
-        let kv_dim = (cfg.num_kv_heads * cfg.head_dim).max(1);
+        let attn_kv_dim = (cfg.num_kv_heads * cfg.head_dim).max(1);
         let q_dim = (cfg.num_attention_heads * cfg.head_dim).max(1);
+
+        let mut max_mla_q_rank = 0_usize;
+        let mut max_mla_q_dim = 0_usize;
+        let mut max_mla_kv_rank = 0_usize;
+        let mut max_mla_d_rope = 0_usize;
+        let mut max_mla_heads = 0_usize;
+        let mut max_mla_v_dim = 0_usize;
+        let mut has_std_attn = false;
+        for l in &model.layers {
+            match &l.mixer {
+                SequenceMixerWeights::Attention(_) => has_std_attn = true,
+                SequenceMixerWeights::Mla(mla) => {
+                    max_mla_q_rank = max_mla_q_rank.max(mla.q_lora_rank());
+                    max_mla_q_dim = max_mla_q_dim.max(mla.q_dim());
+                    max_mla_kv_rank = max_mla_kv_rank.max(mla.kv_lora_rank);
+                    max_mla_d_rope = max_mla_d_rope.max(mla.d_rope);
+                    max_mla_heads = max_mla_heads.max(mla.num_heads);
+                    max_mla_v_dim = max_mla_v_dim.max(mla.v_dim());
+                }
+                SequenceMixerWeights::GatedDeltaNet(_) => {}
+            }
+        }
+        let mla_slot_dim = max_mla_kv_rank.max(max_mla_d_rope);
+        let kv_dim = if has_std_attn || mla_slot_dim == 0 {
+            attn_kv_dim.max(mla_slot_dim).max(1)
+        } else {
+            mla_slot_dim.max(1)
+        };
 
         // Inspect actual DeltaNet dimensions from layers (or fall back to ModelConfig).
         let (dn_heads, dn_dk, dn_dv, dn_conv_dim, dn_conv_k) = model
@@ -217,7 +316,7 @@ impl HybridState {
                     dn.conv_dim(),
                     dn.conv_kernel,
                 )),
-                SequenceMixerWeights::Attention(_) => None,
+                SequenceMixerWeights::Attention(_) | SequenceMixerWeights::Mla(_) => None,
             })
             .unwrap_or_else(|| {
                 let hd = cfg.deltanet_head_dim.max(cfg.head_dim).max(1);
@@ -276,6 +375,7 @@ impl HybridState {
             .max(1);
 
         let dn_v_dim = dn_heads * dn_dv;
+        let has_mla = max_mla_kv_rank > 0;
 
         Ok(Self {
             max_seq_len,
@@ -297,6 +397,34 @@ impl HybridState {
             dn_betas: vec![0.0_f32; dn_heads],
             dn_out: vec![0.0_f32; dn_v_dim],
             dn_norm_out: vec![0.0_f32; dn_v_dim],
+            pool_kv_dim: kv_dim,
+            mla_q_a: vec![0.0_f32; max_mla_q_rank],
+            mla_q_a_norm: vec![0.0_f32; max_mla_q_rank],
+            mla_q: vec![0.0_f32; max_mla_q_dim],
+            mla_kv_a: vec![0.0_f32; max_mla_kv_rank + max_mla_d_rope],
+            mla_c_kv: vec![0.0_f32; max_mla_kv_rank],
+            mla_k_pe: vec![0.0_f32; max_mla_d_rope],
+            mla_q_abs: vec![0.0_f32; max_mla_heads * max_mla_kv_rank],
+            mla_o_latent: vec![0.0_f32; max_mla_heads * max_mla_kv_rank],
+            mla_attn_out: vec![0.0_f32; max_mla_v_dim],
+            mla_ckv_contig: vec![
+                0.0_f32;
+                if has_mla {
+                    max_seq_len * max_mla_kv_rank
+                } else {
+                    0
+                }
+            ],
+            mla_kpe_contig: vec![
+                0.0_f32;
+                if has_mla {
+                    max_seq_len * max_mla_d_rope
+                } else {
+                    0
+                }
+            ],
+            mla_k_pad: vec![0.0_f32; if has_mla { kv_dim } else { 0 }],
+            mla_v_pad: vec![0.0_f32; if has_mla { kv_dim } else { 0 }],
             proj_out: vec![0.0_f32; cfg.hidden_size],
             moe_accum: vec![0.0_f32; cfg.hidden_size],
             router_logits: vec![0.0_f32; max_experts],
@@ -356,6 +484,13 @@ impl HybridModel {
                 LayerKind::GatedDeltaNet => SequenceMixerWeights::GatedDeltaNet(
                     load_deltanet_layer(gguf, path, i, &config)?,
                 ),
+                LayerKind::MlaAttention
+                    if gguf
+                        .tensor(&format!("blk.{i}.attn_kv_a_mqa.weight"))
+                        .is_some() =>
+                {
+                    SequenceMixerWeights::Mla(Box::new(load_mla_layer(gguf, path, i, &config)?))
+                }
                 LayerKind::FullAttention | LayerKind::SparseAttention | LayerKind::MlaAttention => {
                     SequenceMixerWeights::Attention(AttentionMixerWeights {
                         wq: load_matrix(gguf, path, &format!("blk.{i}.attn_q.weight"))?,
@@ -459,6 +594,9 @@ impl HybridModel {
                 SequenceMixerWeights::GatedDeltaNet(dn) => {
                     run_deltanet_layer(state, layer_idx, dn, cfg.rms_norm_eps, num_threads)?;
                 }
+                SequenceMixerWeights::Mla(mla) => {
+                    run_mla_layer(state, layer_idx, mla, cfg, pos, self.neox_rope, num_threads)?;
+                }
             }
             add_inplace(&mut state.x, &state.proj_out)?;
 
@@ -523,6 +661,19 @@ impl HybridModel {
                             + d.norm_weight.len())
                             * 4;
                 }
+                SequenceMixerWeights::Mla(m) => {
+                    total += match &m.q_proj {
+                        MlaQueryProj::Direct { wq } => wq.data.len(),
+                        MlaQueryProj::Compressed {
+                            wq_a,
+                            q_a_norm,
+                            wq_b,
+                        } => wq_a.data.len() + q_a_norm.len() * 4 + wq_b.data.len(),
+                    } + m.w_kv_a_mqa.data.len()
+                        + m.kv_a_norm.len() * 4
+                        + m.w_kv_b.data.len()
+                        + m.wo.data.len();
+                }
             }
             match &l.ffn {
                 FfnWeights::Dense(f) => {
@@ -552,18 +703,19 @@ fn run_attention_layer(
     neox_rope: bool,
     num_threads: usize,
 ) -> Result<()> {
+    let kv_dim = cfg.num_kv_heads * cfg.head_dim;
     run_matvec(&mut state.q, &attn.wq, &state.xb, num_threads)?;
-    run_matvec(&mut state.k, &attn.wk, &state.xb, num_threads)?;
-    run_matvec(&mut state.v, &attn.wv, &state.xb, num_threads)?;
+    run_matvec(&mut state.k[..kv_dim], &attn.wk, &state.xb, num_threads)?;
+    run_matvec(&mut state.v[..kv_dim], &attn.wv, &state.xb, num_threads)?;
 
     if let Some(bias) = &attn.bq {
         add_inplace(&mut state.q, bias)?;
     }
     if let Some(bias) = &attn.bk {
-        add_inplace(&mut state.k, bias)?;
+        add_inplace(&mut state.k[..kv_dim], bias)?;
     }
     if let Some(bias) = &attn.bv {
-        add_inplace(&mut state.v, bias)?;
+        add_inplace(&mut state.v[..kv_dim], bias)?;
     }
 
     if let Some(qn) = &attn.q_norm {
@@ -577,7 +729,7 @@ fn run_attention_layer(
     }
     if let Some(kn) = &attn.k_norm {
         apply_head_rmsnorm(
-            &mut state.k,
+            &mut state.k[..kv_dim],
             cfg.num_kv_heads,
             cfg.head_dim,
             kn,
@@ -594,7 +746,7 @@ fn run_attention_layer(
         neox_rope,
     )?;
     rope_inplace(
-        &mut state.k,
+        &mut state.k[..kv_dim],
         cfg.num_kv_heads,
         cfg.head_dim,
         pos,
@@ -602,15 +754,27 @@ fn run_attention_layer(
         neox_rope,
     )?;
 
+    if state.pool_kv_dim > kv_dim {
+        state.k[kv_dim..state.pool_kv_dim].fill(0.0);
+        state.v[kv_dim..state.pool_kv_dim].fill(0.0);
+    }
     state.manager.write_kv(layer_idx, pos, &state.k, &state.v)?;
     let seq_len = pos + 1;
-    let kv_elems = seq_len * cfg.num_kv_heads * cfg.head_dim;
-    state.manager.gather_kv_contiguous(
-        layer_idx,
-        seq_len,
-        &mut state.k_contig[..kv_elems],
-        &mut state.v_contig[..kv_elems],
-    )?;
+    let kv_elems = seq_len * kv_dim;
+    if state.pool_kv_dim == kv_dim {
+        state.manager.gather_kv_contiguous(
+            layer_idx,
+            seq_len,
+            &mut state.k_contig[..kv_elems],
+            &mut state.v_contig[..kv_elems],
+        )?;
+    } else {
+        for t in 0..seq_len {
+            let (kt, vt) = state.manager.read_kv(layer_idx, t)?;
+            state.k_contig[t * kv_dim..(t + 1) * kv_dim].copy_from_slice(&kt[..kv_dim]);
+            state.v_contig[t * kv_dim..(t + 1) * kv_dim].copy_from_slice(&vt[..kv_dim]);
+        }
+    }
 
     gqa_attention_decode(
         &mut state.attn_out,
@@ -624,6 +788,150 @@ fn run_attention_layer(
     )?;
 
     run_matvec(&mut state.proj_out, &attn.wo, &state.attn_out, num_threads)
+}
+
+fn run_mla_layer(
+    state: &mut HybridState,
+    layer_idx: usize,
+    mla: &MlaMixerWeights,
+    cfg: &ModelConfig,
+    pos: usize,
+    neox_rope: bool,
+    num_threads: usize,
+) -> Result<()> {
+    let q_dim = mla.q_dim();
+    let kv_rank = mla.kv_lora_rank;
+    let d_rope = mla.d_rope;
+    let d_nope = mla.d_nope;
+    let d_v = mla.d_v;
+    let kv_a_dim = kv_rank + d_rope;
+    let q_abs_dim = mla.num_heads * kv_rank;
+    let v_dim = mla.v_dim();
+
+    match &mla.q_proj {
+        MlaQueryProj::Direct { wq } => {
+            run_matvec(&mut state.mla_q[..q_dim], wq, &state.xb, num_threads)?;
+        }
+        MlaQueryProj::Compressed {
+            wq_a,
+            q_a_norm,
+            wq_b,
+        } => {
+            let qr = wq_a.rows;
+            run_matvec(&mut state.mla_q_a[..qr], wq_a, &state.xb, num_threads)?;
+            rmsnorm(
+                &mut state.mla_q_a_norm[..qr],
+                &state.mla_q_a[..qr],
+                q_a_norm,
+                cfg.rms_norm_eps,
+            )?;
+            run_matvec(
+                &mut state.mla_q[..q_dim],
+                wq_b,
+                &state.mla_q_a_norm[..qr],
+                num_threads,
+            )?;
+        }
+    }
+
+    run_matvec(
+        &mut state.mla_kv_a[..kv_a_dim],
+        &mla.w_kv_a_mqa,
+        &state.xb,
+        num_threads,
+    )?;
+    rmsnorm(
+        &mut state.mla_c_kv[..kv_rank],
+        &state.mla_kv_a[..kv_rank],
+        &mla.kv_a_norm,
+        cfg.rms_norm_eps,
+    )?;
+    state.mla_k_pe[..d_rope].copy_from_slice(&state.mla_kv_a[kv_rank..kv_a_dim]);
+
+    // Decoupled RoPE on q_rope (trailing d_rope of each head) and shared k_pe.
+    rope_strided_inplace(
+        &mut state.mla_q[..q_dim],
+        mla.num_heads,
+        mla.q_head_dim(),
+        d_nope,
+        d_rope,
+        pos,
+        cfg.rope_theta,
+        neox_rope,
+    )?;
+    rope_inplace(
+        &mut state.mla_k_pe[..d_rope],
+        1,
+        d_rope,
+        pos,
+        cfg.rope_theta,
+        neox_rope,
+    )?;
+
+    // Store compressed (c_kv, k_pe) inside HybridStateManager's CoW paged KV pool.
+    state.mla_k_pad.fill(0.0);
+    state.mla_v_pad.fill(0.0);
+    state.mla_k_pad[..kv_rank].copy_from_slice(&state.mla_c_kv[..kv_rank]);
+    state.mla_v_pad[..d_rope].copy_from_slice(&state.mla_k_pe[..d_rope]);
+    state
+        .manager
+        .write_kv(layer_idx, pos, &state.mla_k_pad, &state.mla_v_pad)?;
+
+    let seq_len = pos + 1;
+    for t in 0..seq_len {
+        let (kt, vt) = state.manager.read_kv(layer_idx, t)?;
+        state.mla_ckv_contig[t * kv_rank..(t + 1) * kv_rank].copy_from_slice(&kt[..kv_rank]);
+        state.mla_kpe_contig[t * d_rope..(t + 1) * d_rope].copy_from_slice(&vt[..d_rope]);
+    }
+
+    // Absorbed MLA decode: q_abs = W_uk^T @ q_nope -> attend over c_kv -> out = W_uv @ o_latent.
+    mla_q_absorb(
+        &mut state.mla_q_abs[..q_abs_dim],
+        &state.mla_q[..q_dim],
+        &mla.w_kv_b.data,
+        mla.w_kv_b.ggml_type,
+        mla.num_heads,
+        d_nope,
+        d_rope,
+        d_v,
+        kv_rank,
+    )?;
+    mla_attention_decode(
+        &mut state.mla_o_latent[..q_abs_dim],
+        &state.mla_q_abs[..q_abs_dim],
+        &state.mla_q[..q_dim],
+        &state.mla_ckv_contig[..seq_len * kv_rank],
+        &state.mla_kpe_contig[..seq_len * d_rope],
+        seq_len,
+        mla.num_heads,
+        d_nope,
+        d_rope,
+        kv_rank,
+        mla.attn_scale,
+    )?;
+
+    let row_stride = row_bytes(mla.w_kv_b.ggml_type, kv_rank)?;
+    let head_rows = d_nope + d_v;
+    for h in 0..mla.num_heads {
+        let v_row_start = h * head_rows + d_nope;
+        let w_uv = &mla.w_kv_b.data[v_row_start * row_stride..(v_row_start + d_v) * row_stride];
+        matvec_quant(
+            &mut state.mla_attn_out[h * d_v..(h + 1) * d_v],
+            w_uv,
+            mla.w_kv_b.ggml_type,
+            d_v,
+            kv_rank,
+            &state.mla_o_latent[h * kv_rank..(h + 1) * kv_rank],
+            num_threads,
+        )?;
+    }
+
+    run_matvec(
+        &mut state.proj_out,
+        &mla.wo,
+        &state.mla_attn_out[..v_dim],
+        num_threads,
+    )
 }
 
 fn run_deltanet_layer(
@@ -659,18 +967,15 @@ fn run_deltanet_layer(
         num_threads,
     )?;
 
-    // Compute per-head gated decay alpha_h in (0, 1] and update rate beta_h in (0, 1).
-    for h in 0..dn.num_heads {
-        let a_val = state.dn_alpha_raw[h] + dn.dt_bias[h];
-        let softplus_a = if a_val > 20.0 {
-            a_val
-        } else {
-            (1.0_f32 + a_val.exp()).ln()
-        };
-        let g_log = -dn.a_log[h].exp() * softplus_a;
-        state.dn_decays[h] = g_log.exp().clamp(0.0, 1.0);
-        state.dn_betas[h] = 1.0_f32 / (1.0_f32 + (-state.dn_beta_raw[h]).exp());
-    }
+    // Compute per-head gated decay alpha_h in [0, 1] and update rate beta_h in (0, 1).
+    deltanet_prep_gates(
+        &mut state.dn_decays[..dn.num_heads],
+        &mut state.dn_betas[..dn.num_heads],
+        &state.dn_alpha_raw[..dn.num_heads],
+        &state.dn_beta_raw[..dn.num_heads],
+        &dn.a_log[..dn.num_heads],
+        &dn.dt_bias[..dn.num_heads],
+    )?;
 
     // Causal depthwise conv1d + SiLU on concatenated [q, k, v] channels.
     {
@@ -834,24 +1139,96 @@ fn run_moe_ffn(state: &mut HybridState, moe: &MoeFfnWeights, num_threads: usize)
             num_threads,
         )?;
 
-        let shared_scale = if let Some(gate_vec) = &shared.gate_inp {
-            let dot: f32 = gate_vec
-                .iter()
-                .zip(state.xb.iter())
-                .map(|(a, b)| a * b)
-                .sum();
-            1.0_f32 / (1.0_f32 + (-dot).exp())
+        if let Some(gate_vec) = &shared.gate_inp {
+            sigmoid_gate_axpy(
+                &mut state.moe_accum[..hidden],
+                &state.proj_out[..hidden],
+                &state.xb,
+                gate_vec,
+            )?;
         } else {
-            1.0_f32
-        };
-        axpy_inplace(
-            &mut state.moe_accum[..hidden],
-            &state.proj_out[..hidden],
-            shared_scale,
-        )?;
+            axpy_inplace(
+                &mut state.moe_accum[..hidden],
+                &state.proj_out[..hidden],
+                1.0_f32,
+            )?;
+        }
     }
 
     Ok(())
+}
+
+fn load_mla_layer(
+    gguf: &GgufFile,
+    path: &Path,
+    i: usize,
+    cfg: &ModelConfig,
+) -> Result<MlaMixerWeights> {
+    let q_proj = if gguf.tensor(&format!("blk.{i}.attn_q_a.weight")).is_some() {
+        let wq_a = load_matrix(gguf, path, &format!("blk.{i}.attn_q_a.weight"))?;
+        let q_a_norm = load_vec_f32(gguf, path, &format!("blk.{i}.attn_q_a_norm.weight"))?;
+        let wq_b = load_matrix(gguf, path, &format!("blk.{i}.attn_q_b.weight"))?;
+        MlaQueryProj::Compressed {
+            wq_a,
+            q_a_norm,
+            wq_b,
+        }
+    } else {
+        MlaQueryProj::Direct {
+            wq: load_matrix(gguf, path, &format!("blk.{i}.attn_q.weight"))?,
+        }
+    };
+
+    let w_kv_a_mqa = load_matrix(gguf, path, &format!("blk.{i}.attn_kv_a_mqa.weight"))?;
+    let kv_a_norm = load_vec_f32(gguf, path, &format!("blk.{i}.attn_kv_a_norm.weight"))?;
+    let w_kv_b = load_matrix(gguf, path, &format!("blk.{i}.attn_kv_b.weight"))?;
+    let wo = load_matrix(gguf, path, &format!("blk.{i}.attn_output.weight"))?;
+
+    let num_heads = cfg.num_attention_heads.max(1);
+    let kv_lora_rank = kv_a_norm.len();
+    let d_rope = if cfg.qk_rope_head_dim > 0 {
+        cfg.qk_rope_head_dim
+    } else {
+        w_kv_a_mqa.rows.saturating_sub(kv_lora_rank)
+    };
+    let q_total_rows = match &q_proj {
+        MlaQueryProj::Direct { wq } => wq.rows,
+        MlaQueryProj::Compressed { wq_b, .. } => wq_b.rows,
+    };
+    let q_head_dim = q_total_rows / num_heads;
+    let d_nope = q_head_dim.saturating_sub(d_rope);
+    let d_v = (wo.cols / num_heads).max(1);
+
+    if w_kv_b.rows != num_heads * (d_nope + d_v) || w_kv_b.cols != kv_lora_rank {
+        return Err(RadianError::InvalidShape(format!(
+            "blk.{i}.attn_kv_b shape [{}, {}] does not match expected [{}, {}] (heads={num_heads}, d_nope={d_nope}, d_v={d_v})",
+            w_kv_b.rows,
+            w_kv_b.cols,
+            num_heads * (d_nope + d_v),
+            kv_lora_rank
+        )));
+    }
+    if w_kv_a_mqa.rows != kv_lora_rank + d_rope {
+        return Err(RadianError::InvalidShape(format!(
+            "blk.{i}.attn_kv_a_mqa rows {} != kv_lora_rank ({kv_lora_rank}) + d_rope ({d_rope})",
+            w_kv_a_mqa.rows
+        )));
+    }
+
+    let attn_scale = 1.0_f32 / ((d_nope + d_rope).max(1) as f32).sqrt();
+    Ok(MlaMixerWeights {
+        num_heads,
+        d_nope,
+        d_rope,
+        d_v,
+        kv_lora_rank,
+        q_proj,
+        w_kv_a_mqa,
+        kv_a_norm,
+        w_kv_b,
+        wo,
+        attn_scale,
+    })
 }
 
 fn load_deltanet_layer(
@@ -1251,6 +1628,10 @@ mod tests {
             mtp_heads: 0,
             deltanet_head_dim: hd,
             deltanet_conv_kernel: conv_kernel,
+            q_lora_rank: 0,
+            kv_lora_rank: 0,
+            qk_rope_head_dim: 0,
+            v_head_dim: 0,
         };
 
         let mut layers = Vec::new();
@@ -1349,5 +1730,114 @@ mod tests {
         assert_eq!(branch_a_logits, replay_logits);
         let next_tok = sampler.sample(&replay_logits);
         assert!((next_tok as usize) < model.config.vocab_size);
+    }
+
+    #[test]
+    fn deepseek_mla_end_to_end_and_rollback_parity() {
+        let hidden = 8;
+        let heads = 2;
+        let d_nope = 4;
+        let d_rope = 4;
+        let d_v = 3;
+        let q_rank = 6;
+        let kv_rank = 10;
+        let cfg = ModelConfig {
+            family: ModelFamily::DeepSeekMla,
+            vocab_size: 16,
+            hidden_size: hidden,
+            num_layers: 2,
+            num_attention_heads: heads,
+            num_kv_heads: heads,
+            head_dim: d_nope + d_rope,
+            intermediate_size: 12,
+            max_context_len: 32,
+            rms_norm_eps: 1e-5,
+            rope_theta: 10_000.0,
+            layer_schedule: vec![LayerKind::MlaAttention; 2],
+            num_experts: 4,
+            num_active_experts: 2,
+            num_shared_experts: 1,
+            mtp_heads: 0,
+            deltanet_head_dim: 0,
+            deltanet_conv_kernel: 0,
+            q_lora_rank: q_rank,
+            kv_lora_rank: kv_rank,
+            qk_rope_head_dim: d_rope,
+            v_head_dim: d_v,
+        };
+
+        let make_mla = |compressed: bool, seed: usize| {
+            let q_proj = if compressed {
+                MlaQueryProj::Compressed {
+                    wq_a: f32_matrix(q_rank, hidden, seed + 1, 0.05),
+                    q_a_norm: vec![1.0; q_rank],
+                    wq_b: f32_matrix(heads * (d_nope + d_rope), q_rank, seed + 2, 0.05),
+                }
+            } else {
+                MlaQueryProj::Direct {
+                    wq: f32_matrix(heads * (d_nope + d_rope), hidden, seed + 1, 0.05),
+                }
+            };
+            SequenceMixerWeights::Mla(Box::new(MlaMixerWeights {
+                num_heads: heads,
+                d_nope,
+                d_rope,
+                d_v,
+                kv_lora_rank: kv_rank,
+                q_proj,
+                w_kv_a_mqa: f32_matrix(kv_rank + d_rope, hidden, seed + 3, 0.05),
+                kv_a_norm: vec![1.0; kv_rank],
+                w_kv_b: f32_matrix(heads * (d_nope + d_v), kv_rank, seed + 4, 0.05),
+                wo: f32_matrix(hidden, heads * d_v, seed + 5, 0.05),
+                attn_scale: 1.0_f32 / ((d_nope + d_rope) as f32).sqrt(),
+            }))
+        };
+
+        // Layer 0 uses compressed Q-LoRA (DeepSeek-V2/V3), layer 1 uses direct Q (DeepSeek-V2-Lite).
+        let model = HybridModel {
+            config: cfg,
+            arch_name: "deepseek2".to_string(),
+            neox_rope: false,
+            token_embd: f32_matrix(16, hidden, 77, 0.1),
+            layers: vec![
+                HybridLayerWeights {
+                    attn_norm: vec![1.0; hidden],
+                    mixer: make_mla(true, 10),
+                    ffn_norm: vec![1.0; hidden],
+                    ffn: FfnWeights::Dense(DenseFfnWeights {
+                        w_gate: f32_matrix(12, hidden, 21, 0.04),
+                        w_up: f32_matrix(12, hidden, 22, 0.04),
+                        w_down: f32_matrix(hidden, 12, 23, 0.04),
+                    }),
+                },
+                HybridLayerWeights {
+                    attn_norm: vec![1.0; hidden],
+                    mixer: make_mla(false, 30),
+                    ffn_norm: vec![1.0; hidden],
+                    ffn: make_moe_ffn(hidden, 12, 40),
+                },
+            ],
+            output_norm: vec![1.0; hidden],
+            output_head: None,
+        };
+
+        let mut state = HybridState::new(&model, 32, 4).unwrap();
+        assert!(model.weight_bytes() > 0);
+        for (pos, &tok) in [1_u32, 3, 6].iter().enumerate() {
+            let logits = model.forward_token(&mut state, tok, pos, 1).unwrap();
+            assert!(logits.iter().all(|v| v.is_finite()));
+        }
+        let cp = state.checkpoint();
+        let a0 = model.forward_token(&mut state, 9, 3, 1).unwrap().to_vec();
+        let a1 = model.forward_token(&mut state, 12, 4, 1).unwrap().to_vec();
+
+        // Rollback across rejected speculative branch and verify bit-exact replay.
+        state.rollback(cp).unwrap();
+        let _ = model.forward_token(&mut state, 2, 3, 1).unwrap();
+        let _ = model.forward_token(&mut state, 15, 4, 1).unwrap();
+        state.rollback(cp).unwrap();
+
+        assert_eq!(model.forward_token(&mut state, 9, 3, 1).unwrap(), &a0[..]);
+        assert_eq!(model.forward_token(&mut state, 12, 4, 1).unwrap(), &a1[..]);
     }
 }

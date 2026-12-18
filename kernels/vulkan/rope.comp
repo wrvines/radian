@@ -1,0 +1,40 @@
+#version 450
+
+// Radian Vulkan Compute Shader: Strict Tier 1-3 Dynamic-Position RoPE (interleaved or NeoX).
+// Reads position from step_params[0] so command buffers can replay across decode steps.
+// Launch: grid=(num_heads, 1, 1).
+
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform PushConstants {
+    uint head_dim;
+    float rope_theta;
+    uint neox_style;
+} pc;
+
+layout(std430, binding = 0) buffer Vec { float vec[]; };
+layout(std430, binding = 1) readonly buffer StepParams { int step_params[]; };
+
+void main() {
+    uint head = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+    uint wg = gl_WorkGroupSize.x;
+    uint half_dim = pc.head_dim >> 1;
+    float pos = float(step_params[0]);
+    float dim_f = float(pc.head_dim);
+    uint base = head * pc.head_dim;
+
+    for (uint i = tid; i < half_dim; i += wg) {
+        float freq = 1.0 / pow(pc.rope_theta, float(2u * i) / dim_f);
+        float angle = pos * freq;
+        float sin_a = sin(angle);
+        float cos_a = cos(angle);
+
+        uint idx0 = (pc.neox_style != 0u) ? (base + i) : (base + 2u * i);
+        uint idx1 = (pc.neox_style != 0u) ? (base + i + half_dim) : (base + 2u * i + 1u);
+        float v0 = vec[idx0];
+        float v1 = vec[idx1];
+        vec[idx0] = v0 * cos_a - v1 * sin_a;
+        vec[idx1] = v0 * sin_a + v1 * cos_a;
+    }
+}
